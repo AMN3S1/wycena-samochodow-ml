@@ -7,15 +7,20 @@
 # Dane: Kaggle, S. Cyperski, „Car sales offers from otomoto.pl 2023”
 # (plik otomoto_offers_eng_23-04-2023.csv, 208 205 ofert, separator ';').
 #
+# Zakres danych: samochody, jakie salony przyjmują w rozliczeniu – nieuszkodzone i nie starsze niż
+# MAX_AGE lat (domyślnie 10; granicę można zmienić w jednym miejscu poniżej).
+#
 # Kroki:
-# 1. Wczytanie danych, filtrowanie (tylko samochody używane, ceny w PLN, usunięcie wartości skrajnych)
-#    i usunięcie duplikatów ogłoszeń.
+# 1. Wczytanie danych, filtrowanie (tylko samochody używane, ceny w PLN, usunięcie wartości skrajnych,
+#    zakres pracy: auta nieuszkodzone do MAX_AGE lat) i usunięcie duplikatów ogłoszeń.
 # 2. Inżynieria cech (wiek, przebieg, moc, pojemność, województwo, liczba elementów wyposażenia...).
 # 3. Podział na zbiór uczący i testowy (80/20).
 # 4. Modele: model naiwny (mediana), regresja grzbietowa (Ridge, λ dobrane 5-krotną walidacją krzyżową),
 #    las losowy, HistGradientBoosting, LightGBM
 #    (LightGBM: strojenie hiperparametrów i 5-krotna walidacja krzyżowa na zbiorze uczącym).
-# 5. Ocena na zbiorze testowym: MAE, RMSE, MAPE, R².
+# 5. Ocena na zbiorze testowym: R², RMSE, MAE, MAPE; błąd w grupach aut (wiek, wycena, nadwozie, marka...).
+# 6. Interpretacja: ważność cech, zmiana wyceny po zmianie jednej cechy.
+# 7. Analiza scenariuszowa: wycena przykładowych konfiguracji aut.
 #
 # Uruchomienie: `python mvp_model.py` (lub komórka po komórce w VS Code / Jupyter).
 # Strojenie hiperparametrów jest domyślnie wyłączone (trwa kilkadziesiąt minut); włącza je
@@ -55,6 +60,7 @@ RUN_TUNING = os.environ.get("RUN_TUNING", "0") == "1"  # losowe przeszukiwanie h
 N_TUNING_TRIALS = 30
 warnings.filterwarnings("ignore", message=".*eval_set.*")  # LightGBM >= 4.7: ostrzeżenie o nazwie argumentu
 REFERENCE_YEAR = 2023  # rok pobrania ofert – od niego liczymy wiek auta
+MAX_AGE = 10  # zakres pracy: auta nie starsze niż 10 lat (granica przyjmowania aut w rozliczeniu)
 
 # %% [markdown]
 # ## 1. Wczytanie i filtrowanie danych
@@ -80,16 +86,19 @@ df["engine_cm3"] = to_number(df["engine_displacement"])
 df["power_km"] = to_number(df["power"])
 df["fuel_city_l100"] = to_number(df["fuel_consumption_in_city"])
 
-# Filtry odpowiadające zastosowaniu w salonie (wycena aut używanych z rynku):
+# Filtry: najpierw jakość danych, potem zakres pracy – auta, jakie salon przyjmuje w rozliczeniu
+# (nieuszkodzone, nie starsze niż MAX_AGE lat).
 n0 = len(df)
 filters = {
     "tylko samochody używane": df["state"] == "Used",
     "cena w PLN": df["currency"] == "PLN",
     "cena 2 000 – 1 500 000 PLN": df["price"].between(2_000, 1_500_000),
-    "rok produkcji 1990–2023": df["production_year"].between(1990, 2023),
     "przebieg 1 – 1 000 000 km": df["mileage_km"].between(1, 1_000_000),
     "moc 30 – 1 000 KM lub brak": df["power_km"].between(30, 1_000) | df["power_km"].isna(),
     "paliwo inne niż wodór": df["fuel_type"] != "Hydrogen",
+    "auta nieuszkodzone": df["damaged"] != "Tak",
+    f"wiek do {MAX_AGE} lat (rok produkcji {REFERENCE_YEAR - MAX_AGE}–{REFERENCE_YEAR})":
+        df["production_year"].between(REFERENCE_YEAR - MAX_AGE, REFERENCE_YEAR),
 }
 mask = pd.Series(True, index=df.index)
 filter_log = []
@@ -98,7 +107,8 @@ for name, cond in filters.items():
     mask &= cond
     filter_log.append((name, int(before - mask.sum())))
 df = df[mask].copy()
-print(pd.DataFrame(filter_log, columns=["filtr", "usunięto wierszy"]).to_string(index=False))
+filter_log = pd.DataFrame(filter_log, columns=["filtr", "usunięto wierszy"])
+print(filter_log.to_string(index=False))
 print(f"Po filtrowaniu: {len(df):,} z {n0:,} ofert")
 
 # Duplikaty ogłoszeń: to samo auto wystawione kilka razy (każde ogłoszenie ma własne id).
@@ -121,6 +131,11 @@ same_reg = has_reg & df.assign(reg=reg).duplicated(subset=["reg", "vehicle_brand
 df = df[~same_reg].sort_index()
 print(f"Duplikaty: {n_same_desc} (ten sam opis i lokalizacja) + {int(same_reg.sum())} (ten sam nr rejestracyjny); "
       f"zostało {len(df):,} ofert")
+pd.concat([filter_log, pd.DataFrame([
+    ("duplikaty: ten sam opis auta i lokalizacja", n_same_desc),
+    ("duplikaty: ten sam numer rejestracyjny", int(same_reg.sum())),
+    ("pozostało ofert", len(df)),
+], columns=filter_log.columns)]).to_csv(RESULTS_DIR / "data_filtering.csv", index=False, sep=";")
 
 # %% [markdown]
 # ## 2. Inżynieria cech
@@ -144,10 +159,11 @@ df["voivodeship"] = df["location"].map(extract_voivodeship)
 df["age"] = REFERENCE_YEAR - df["production_year"]
 df["mileage_per_year"] = df["mileage_km"] / df["age"].clip(lower=1)
 
-# Kolumny „Tak”/brak -> 1/0 (stan prawny i historia pojazdu)
+# Kolumny „Tak”/brak -> 1/0 (stan prawny i historia pojazdu). Flagi „uszkodzony” nie ma wśród cech:
+# po ograniczeniu zbioru do aut nieuszkodzonych ma ona jedną wartość.
 YES_FLAGS = [
     "registered_in_poland", "first_owner_from_new", "no_accident", "serviced_at_aso",
-    "damaged", "vat_margin", "vat", "leasing", "financing_possibility",
+    "vat_margin", "vat", "leasing", "financing_possibility",
     "has_a_registration_number", "particulate_filter", "tuning",
 ]
 for c in YES_FLAGS:
@@ -200,15 +216,42 @@ axes[0].hist(y[y <= 300_000] / 1000, bins=60, color="#2a6fb0")
 axes[0].set(xlabel="Cena [tys. PLN]", ylabel="Liczba ofert",
             title="Ceny do 300 tys. PLN (" + f"{(y <= 300_000).mean() * 100:.1f}".replace(".", ",") + "% ofert)")
 axes[1].hist(np.log10(y), bins=60, color="#2a6fb0")
-ticks = [2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_500_000]
+ticks = [t for t in [2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_500_000] if t >= y.min()]
 axes[1].set_xticks(np.log10(ticks))
 axes[1].set_xticklabels([f"{v // 1000}" for v in ticks])
 axes[1].set(xlabel="Cena [tys. PLN], skala logarytmiczna", ylabel="Liczba ofert", title="Ceny w skali logarytmicznej")
 fig.tight_layout()
 fig.savefig(RESULTS_DIR / "price_distribution.png", dpi=150)
 
+# Wybrane charakterystyki zbioru (do opisu danych w pracy)
+log_price = np.log(df["price"])
+top_brands = df["vehicle_brand"].value_counts(normalize=True).head(5) * 100
+description = {
+    "liczba ofert": len(df),
+    "liczba marek": df["vehicle_brand"].nunique(),
+    "liczba modeli (marka + model)": df.groupby(["vehicle_brand", "vehicle_model"]).ngroups,
+    "skośność ceny": df["price"].skew(),
+    "skośność log(ceny)": log_price.skew(),
+    "udział ofert do 300 tys. PLN [%]": (df["price"] <= 300_000).mean() * 100,
+    "korelacja log(ceny) z wiekiem": log_price.corr(df["age"]),
+    "korelacja log(ceny) z przebiegiem": log_price.corr(df["mileage_km"]),
+    "korelacja log(ceny) z mocą": log_price.corr(df["power_km"]),
+    **{f"marka {b} [%]": v for b, v in top_brands.items()},
+    **{f"paliwo {k} [%]": v for k, v in (df["fuel_type"].value_counts(normalize=True) * 100).items()},
+    **{f"skrzynia {k} [%]": v for k, v in (df["transmission"].value_counts(normalize=True) * 100).items()},
+    **{f"sprzedawca {k} [%]": v for k, v in (df["seller_type"].value_counts(normalize=True) * 100).items()},
+    **{f"nadwozie {k} [%]": v for k, v in (df["body_type"].value_counts(normalize=True) * 100).items()},
+    **{f"braki: {c} [%]": (df[c] == "brak").mean() * 100
+       for c in ["generation", "drive_type", "color_type", "country_of_origin"]},
+    "braki: fuel_city_l100 [%]": df["fuel_city_l100"].isna().mean() * 100,
+    **{f"mediana ceny, wiek {a} [PLN]": df.loc[df["age"] == a, "price"].median() for a in range(0, MAX_AGE + 1)},
+}
+description = pd.Series(description, name="wartość").round(2)
+print(description.to_string())
+description.rename_axis("charakterystyka").to_csv(RESULTS_DIR / "data_description.csv", sep=";", decimal=",")
+
 # Cena a wiek auta: mediana i rozstęp międzykwartylowy
-by_age = df[df["age"] <= 30].groupby("age")["price"].quantile([0.25, 0.5, 0.75]).unstack() / 1000
+by_age = df.groupby("age")["price"].quantile([0.25, 0.5, 0.75]).unstack() / 1000
 fig, ax = plt.subplots(figsize=(7, 3.8))
 ax.fill_between(by_age.index, by_age[0.25], by_age[0.75], color="#2a6fb0", alpha=0.25, label="kwartyl 1–3")
 ax.plot(by_age.index, by_age[0.5], color="#2a6fb0", marker="o", ms=3, label="mediana")
@@ -233,14 +276,14 @@ print(f"Zbiór uczący: {len(X_train):,}, testowy: {len(X_test):,}")
 
 # %%
 def evaluate(name: str, y_true: np.ndarray, y_pred: np.ndarray, seconds: float) -> dict:
-    """Miary błędu liczone w złotówkach (po powrocie z log-skali)."""
+    """Miary jakości liczone w złotówkach (po powrocie z log-skali); R² jako podstawowa miara regresji."""
     return {
         "model": name,
-        "MAE [PLN]": mean_absolute_error(y_true, y_pred),
+        "R2": r2_score(y_true, y_pred),
         "RMSE [PLN]": np.sqrt(mean_squared_error(y_true, y_pred)),
+        "MAE [PLN]": mean_absolute_error(y_true, y_pred),
         "MAPE [%]": np.mean(np.abs((y_true - y_pred) / y_true)) * 100,
         "MdAPE [%]": np.median(np.abs((y_true - y_pred) / y_true)) * 100,
-        "R2": r2_score(y_true, y_pred),
         "czas uczenia [s]": seconds,
     }
 
@@ -409,7 +452,8 @@ if RUN_TUNING:
             params["alpha"] = 0.3  # próg funkcji Hubera w skali log(ceny)
         cv = cv_lightgbm(params, X_train_lgb, y_train_log)
         row = {"próba": i, **{k: params.get(k) for k in TUNING_SPACE},
-               **cv[["MAE [PLN]", "RMSE [PLN]", "MAPE [%]", "MdAPE [%]", "liczba drzew"]].mean().round(2).to_dict(),
+               "R2": round(cv["R2"].mean(), 4),
+               **cv[["RMSE [PLN]", "MAE [PLN]", "MAPE [%]", "MdAPE [%]", "liczba drzew"]].mean().round(2).to_dict(),
                "czas [s]": round(cv["czas uczenia [s]"].sum())}
         tuning_rows.append(row)
         print(f"strojenie {i:2d}/{N_TUNING_TRIALS}: MAPE {row['MAPE [%]']:.2f}%  MAE {row['MAE [PLN]']:.0f}  {row['czas [s]']} s", flush=True)
@@ -425,7 +469,8 @@ def cv_and_fit(name: str, params: dict, X_fit: pd.DataFrame, y_fit_log: pd.Serie
     """5-krotna CV, a potem model uczony na całym podanym zbiorze (liczba drzew = średnia z CV)."""
     cv = cv_lightgbm(params, X_fit, y_fit_log)
     summary = cv.drop(columns="podział").agg(["mean", "std"]).rename(index={"mean": "średnia", "std": "odch. std."})
-    cv_tables[name] = pd.concat([cv.set_index("podział"), summary]).round(2)
+    table = pd.concat([cv.set_index("podział"), summary])
+    cv_tables[name] = table.round(2).assign(R2=table["R2"].round(4))
     print(f"{name}, {N_SPLITS}-krotna walidacja krzyżowa ({len(X_fit):,} ofert):")
     print(cv_tables[name].to_string())
     n_trees = int(round(cv["liczba drzew"].mean()))
@@ -436,132 +481,77 @@ def cv_and_fit(name: str, params: dict, X_fit: pd.DataFrame, y_fit_log: pd.Serie
     return model
 
 
-# Model z parametrami wyjściowymi (przed strojeniem) i model po strojeniu – oba na wszystkich ofertach
+# Model z parametrami wyjściowymi (przed strojeniem) i model po strojeniu
 lgbm_mvp = cv_and_fit("LightGBM (parametry wyjściowe)", LGBM_PARAMS_MVP, X_train_lgb, y_train_log)
 lgbm = cv_and_fit("LightGBM (po strojeniu)", LGBM_PARAMS, X_train_lgb, y_train_log)
 for name, model in [("LightGBM (parametry wyjściowe)", lgbm_mvp), ("LightGBM (po strojeniu)", lgbm)]:
     predictions[name] = np.exp(model.predict(X_test_lgb))
     results.append(evaluate(name, y_test, predictions[name], model.fit_seconds_))
 
-# 4.5 Wariant dla salonu: auta nieuszkodzone, nie starsze niż 15 lat.
-# Ten sam podział na zbiór uczący i testowy – segment to podzbiór obu części.
-SEGMENT_MAX_AGE = 15
-
-
-def in_segment(frame: pd.DataFrame) -> pd.Series:
-    return (frame["damaged"] == 0) & (frame["age"] <= SEGMENT_MAX_AGE)
-
-
-seg_train, seg_test = in_segment(X_train), in_segment(X_test)
-print(f"Segment salonu: {int(in_segment(X).sum()):,} z {len(X):,} ofert "
-      f"(zbiór uczący {int(seg_train.sum()):,}, testowy {int(seg_test.sum()):,})")
-lgbm_seg = cv_and_fit("LightGBM – model segmentowy", LGBM_PARAMS, X_train_lgb[seg_train], y_train_log[seg_train])
-pred_seg = np.exp(lgbm_seg.predict(X_test_lgb[seg_test]))
-
 # %% [markdown]
 # ## 5. Wyniki na zbiorze testowym
 
 # %%
 res = pd.DataFrame(results).round(2)
+res["R2"] = pd.DataFrame(results)["R2"].round(4)
 print(res.to_string(index=False))
 res.to_csv(RESULTS_DIR / "metrics.csv", index=False, sep=";", decimal=",")
 pd.concat(cv_tables, names=["wariant", "podział"]).to_csv(RESULTS_DIR / "cv_lightgbm.csv", sep=";", decimal=",")
 
-# Model pełny i model segmentowy obok siebie (zbiór testowy)
+# Błąd najlepszego modelu w grupach aut. Przedziały cenowe wyznaczamy według wyceny modelu,
+# a nie ceny rzeczywistej: przy wycenie auta salon zna tylko wycenę.
 best = "LightGBM (po strojeniu)"
-seg_rows = [
-    ("Model pełny – wszystkie oferty", y_test, predictions[best]),
-    ("Model pełny – segment salonu", y_test[seg_test], predictions[best][seg_test.values]),
-    ("Model segmentowy – segment salonu", y_test[seg_test], pred_seg),
-]
-seg_res = pd.DataFrame([
-    {"wariant": name, "liczba ofert (test)": len(yt), **{k: v for k, v in evaluate(name, yt, yp, 0).items()
-                                                        if k not in ("model", "czas uczenia [s]")}}
-    for name, yt, yp in seg_rows
-]).round(2)
-print(seg_res.to_string(index=False))
-seg_res.to_csv(RESULTS_DIR / "segment_comparison.csv", index=False, sep=";", decimal=",")
-
-# Błąd najlepszego modelu w przedziałach cenowych (ważne dla salonu: auta tanie vs drogie)
-bands = pd.cut(y_test, [0, 20_000, 50_000, 100_000, 200_000, np.inf],
-               labels=["<20k", "20–50k", "50–100k", "100–200k", ">200k"])
-err = pd.DataFrame({"band": bands, "y": y_test, "p": predictions[best]})
-by_band = err.groupby("band", observed=True).apply(
-    lambda g: pd.Series({
-        "liczba ofert": len(g),
-        "MAE [PLN]": mean_absolute_error(g.y, g.p),
-        "MAPE [%]": np.mean(np.abs(g.y - g.p) / g.y) * 100,
-    }), include_groups=False,
-).round(1)
-print(by_band)
-by_band.to_csv(RESULTS_DIR / "error_by_price_band.csv", sep=";", decimal=",")
-
-# Błąd modelu pełnego w grupach ofert oraz udział wycen z błędem do 10% i do 20% ceny
 pred_test = pd.Series(predictions[best], index=X_test.index)
-ape_test = (pred_test - y_test).abs() / y_test * 100
-# liczba ofert danego modelu auta (marka + model) w zbiorze uczącym – rzadkie modele model zna słabiej
-model_counts = X_train.groupby(["vehicle_brand", "vehicle_model"]).size()
-n_model = pd.Series(pd.MultiIndex.from_frame(X_test[["vehicle_brand", "vehicle_model"]]).map(model_counts),
-                    index=X_test.index).fillna(0)
-groups = {
-    "wszystkie oferty": pd.Series(True, index=X_test.index),
-    "segment salonu": seg_test,
-    "poza segmentem": ~seg_test,
-    "nieuszkodzone": X_test["damaged"] == 0,
-    "uszkodzone": X_test["damaged"] == 1,
-    "wiek 0–3 lata": X_test["age"].between(0, 3),
-    "wiek 4–8 lat": X_test["age"].between(4, 8),
-    "wiek 9–15 lat": X_test["age"].between(9, 15),
-    "wiek ponad 15 lat": X_test["age"] > 15,
-    "sprzedawca: osoba prywatna": X_test["seller_type"] == "Private person",
-    "sprzedawca: dealer": X_test["seller_type"] == "Dealer",
-    "sprzedawca: autoryzowany dealer": X_test["seller_type"] == "Authorized Dealer",
-    "segment salonu, cena <20k": seg_test & (bands == "<20k"),
-    "segment salonu, cena 20–50k": seg_test & (bands == "20–50k"),
-    "segment salonu, cena 50–100k": seg_test & (bands == "50–100k"),
-    "segment salonu, cena 100–200k": seg_test & (bands == "100–200k"),
-    "segment salonu, cena >200k": seg_test & (bands == ">200k"),
-    "model auta: poniżej 50 ofert w zbiorze uczącym": n_model < 50,
-    "model auta: 50–500 ofert w zbiorze uczącym": n_model.between(50, 500),
-    "model auta: ponad 500 ofert w zbiorze uczącym": n_model > 500,
-    "segment salonu, model auta: poniżej 50 ofert": seg_test & (n_model < 50),
-    "segment salonu, model auta: 50–500 ofert": seg_test & n_model.between(50, 500),
-    "segment salonu, model auta: ponad 500 ofert": seg_test & (n_model > 500),
-}
-by_group = pd.DataFrame({
-    name: {
+abs_err = (pred_test - y_test).abs()
+ape_test = abs_err / y_test * 100
+
+
+def group_metrics(m: pd.Series) -> dict:
+    return {
         "liczba ofert": int(m.sum()),
-        "MAE [PLN]": (pred_test - y_test)[m].abs().mean(),
+        "R2": r2_score(y_test[m], pred_test[m]),
+        "MAE [PLN]": abs_err[m].mean(),
         "MAPE [%]": ape_test[m].mean(),
         "MdAPE [%]": ape_test[m].median(),
         "błąd do 10% [% ofert]": (ape_test[m] <= 10).mean() * 100,
         "błąd do 20% [% ofert]": (ape_test[m] <= 20).mean() * 100,
-    } for name, m in groups.items()
-}).T.round(1)
-print(by_group.to_string())
-by_group.rename_axis("grupa").to_csv(RESULTS_DIR / "error_by_group.csv", sep=";", decimal=",")
+    }
 
-# Wrażliwość wyniku na granicę wieku w definicji segmentu salonu (auta nieuszkodzone, model pełny).
-# Autoryzowani dealerzy stosują zwykle granice 5–10 lat; w pracy przyjęto 15 lat.
-sens_rows = []
-for max_age in [5, 7, 10, SEGMENT_MAX_AGE]:
-    m = (X_test["damaged"] == 0) & (X_test["age"] <= max_age)
-    sens_rows.append({
-        "granica wieku [lata]": max_age,
-        "udział w zbiorze [%]": ((X["damaged"] == 0) & (X["age"] <= max_age)).mean() * 100,
-        "liczba ofert (test)": int(m.sum()),
-        "MAE [PLN]": (pred_test - y_test)[m].abs().mean(),
-        "MAPE [%]": ape_test[m].mean(),
-        "błąd do 10% [% ofert]": (ape_test[m] <= 10).mean() * 100,
-        "błąd do 20% [% ofert]": (ape_test[m] <= 20).mean() * 100,
-    })
-sens = pd.DataFrame(sens_rows).round(1)
-print(sens.to_string(index=False))
-sens.to_csv(RESULTS_DIR / "segment_age_sensitivity.csv", index=False, sep=";", decimal=",")
+
+AGE_BANDS = [(0, 2, "0–2 lata"), (3, 4, "3–4 lata"), (5, 6, "5–6 lat"), (7, 8, "7–8 lat"), (9, 10, "9–10 lat")]
+PRICE_LABELS = ["do 30 tys.", "30–50 tys.", "50–100 tys.", "100–200 tys.", "powyżej 200 tys."]
+price_band = pd.cut(pred_test, [0, 30_000, 50_000, 100_000, 200_000, np.inf], labels=PRICE_LABELS)
+BODY_PL = {"Compact": "kompakt", "Station wagon": "kombi", "Sedan": "sedan", "SUV": "SUV", "Minivan": "minivan",
+           "City cars": "auto miejskie", "Small cars": "auto małe", "Coupe": "coupe", "Cabriolet": "kabriolet"}
+FUEL_PL = {"Gasoline": "benzyna", "Diesel": "olej napędowy", "Hybrid": "hybryda", "Gasoline + LPG": "benzyna + LPG",
+           "Electric": "elektryczny"}
+SELLER_PL = {"Private person": "osoba prywatna", "Dealer": "dealer", "Authorized Dealer": "autoryzowany dealer"}
+# liczba ofert danego modelu auta (marka + model) w zbiorze uczącym – rzadkie modele model zna słabiej
+model_counts = X_train.groupby(["vehicle_brand", "vehicle_model"]).size()
+n_model = pd.Series(pd.MultiIndex.from_frame(X_test[["vehicle_brand", "vehicle_model"]]).map(model_counts),
+                    index=X_test.index).fillna(0)
+top_brands_test = X_test["vehicle_brand"].value_counts().head(15).index
+
+group_defs = [("wszystkie oferty", "wszystkie", pd.Series(True, index=X_test.index))]
+group_defs += [("wiek", label, X_test["age"].between(lo, hi)) for lo, hi, label in AGE_BANDS]
+group_defs += [("wycena modelu [PLN]", label, price_band == label) for label in PRICE_LABELS]
+group_defs += [("typ nadwozia", pl, X_test["body_type"] == en) for en, pl in BODY_PL.items()]
+group_defs += [("rodzaj paliwa", pl, X_test["fuel_type"] == en) for en, pl in FUEL_PL.items()]
+group_defs += [("typ sprzedawcy", pl, X_test["seller_type"] == en) for en, pl in SELLER_PL.items()]
+group_defs += [("marka", b, X_test["vehicle_brand"] == b) for b in top_brands_test]
+group_defs += [("marka", "pozostałe marki", ~X_test["vehicle_brand"].isin(top_brands_test))]
+group_defs += [("liczba ofert modelu auta w zbiorze uczącym", label, m) for label, m in [
+    ("poniżej 50", n_model < 50), ("50–500", n_model.between(50, 500)), ("ponad 500", n_model > 500)]]
+MIN_GROUP = 50  # grup mniejszych nie raportujemy – miary byłyby niestabilne
+by_group = pd.DataFrame([{"kryterium": k, "grupa": g, **group_metrics(m)}
+                         for k, g, m in group_defs if m.sum() >= MIN_GROUP])
+by_group = by_group.round(1).assign(R2=by_group["R2"].round(3))
+print(by_group.to_string(index=False))
+by_group.to_csv(RESULTS_DIR / "error_by_group.csv", index=False, sep=";", decimal=",")
 
 
 # Porównania „co by było, gdyby”: o ile zmienia się wycena modelu po zmianie jednej cechy tego samego auta
-# (auta z segmentu salonu ze zbioru testowego). To własność modelu, a nie oszacowanie efektu przyczynowego.
+# (auta ze zbioru testowego). To własność modelu, a nie oszacowanie efektu przyczynowego.
 def what_if(name: str, change, rows: pd.Series) -> dict:
     X_base = X_test_lgb[rows]
     X_mod = X_base.copy()
@@ -585,13 +575,16 @@ def add_value(col, delta):
     return change
 
 
+all_test = pd.Series(True, index=X_test.index)
 what_if_res = pd.DataFrame([
     what_if("skrzynia manualna → automatyczna", set_value("transmission", "Automatic"),
-            seg_test & (X_test["transmission"] == "Manual")),
-    what_if("przebieg +50 000 km", add_value("mileage_km", 50_000), seg_test),
-    what_if("wiek +1 rok", add_value("age", 1), seg_test),
-    what_if("deklaracja „bezwypadkowy”", set_value("no_accident", 1), seg_test & (X_test["no_accident"] == 0)),
-    what_if("auto oznaczone jako uszkodzone", set_value("damaged", 1), X_test["damaged"] == 0),
+            X_test["transmission"] == "Manual"),
+    what_if("przebieg +50 000 km", add_value("mileage_km", 50_000), all_test),
+    what_if("wiek +1 rok", add_value("age", 1), X_test["age"] < MAX_AGE),  # bez wychodzenia poza zakres wieku
+    what_if("deklaracja „bezwypadkowy”", set_value("no_accident", 1), X_test["no_accident"] == 0),
+    what_if("deklaracja „serwisowany w ASO”", set_value("serviced_at_aso", 1), X_test["serviced_at_aso"] == 0),
+    what_if("sprzedawca prywatny → autoryzowany dealer", set_value("seller_type", "Authorized Dealer"),
+            X_test["seller_type"] == "Private person"),
 ]).round(1)
 print(what_if_res.to_string(index=False))
 what_if_res.to_csv(RESULTS_DIR / "what_if.csv", index=False, sep=";", decimal=",")
@@ -603,7 +596,7 @@ what_if_res.to_csv(RESULTS_DIR / "what_if.csv", index=False, sep=";", decimal=",
 # Cena rzeczywista vs przewidywana (skala logarytmiczna)
 fig, ax = plt.subplots(figsize=(6, 6))
 ax.scatter(y_test, predictions[best], s=2, alpha=0.2, color="#2a6fb0")
-lims = [2_000, 1_500_000]
+lims = [min(y_test.min(), predictions[best].min()) * 0.8, 1_500_000]
 ax.plot(lims, lims, color="#c0392b", lw=1)
 ax.set(xscale="log", yscale="log", xlim=lims, ylim=lims,
        xlabel="Cena rzeczywista [PLN]", ylabel="Cena przewidywana [PLN]",
@@ -618,7 +611,11 @@ imp.round(2).rename("udział [%]").rename_axis("cecha").to_csv(RESULTS_DIR / "fe
 FEATURE_LABELS = {
     "age": "wiek", "mileage_km": "przebieg", "power_km": "moc silnika", "generation": "generacja",
     "vehicle_model": "model", "transmission": "skrzynia biegów", "engine_cm3": "pojemność silnika",
-    "vehicle_brand": "marka", "damaged": "uszkodzony", "mileage_per_year": "przebieg na rok",
+    "vehicle_brand": "marka", "mileage_per_year": "przebieg na rok", "color_type": "rodzaj lakieru",
+    "serviced_at_aso": "serwisowany w ASO", "first_owner_from_new": "pierwszy właściciel",
+    "registered_in_poland": "zarejestrowany w Polsce", "vat_margin": "faktura VAT marża",
+    "number_of_doors": "liczba drzwi", "number_of_seats": "liczba miejsc",
+    "has_a_registration_number": "numer rejestracyjny", "particulate_filter": "filtr cząstek stałych",
     "equipment_count": "liczba elementów wyposażenia", "body_type": "typ nadwozia", "vat": "faktura VAT",
     "country_of_origin": "kraj pochodzenia", "drive_type": "napęd", "fuel_type": "rodzaj paliwa",
     "seller_type": "typ sprzedawcy", "voivodeship": "województwo", "color": "kolor",
@@ -626,6 +623,11 @@ FEATURE_LABELS = {
     "eq_bluetooth_interface": "wyposażenie: Bluetooth", "eq_start/stop_system": "wyposażenie: system start-stop",
     "eq_usb_socket": "wyposażenie: gniazdo USB", "eq_front_lamps_in_led_technology": "wyposażenie: reflektory LED",
     "eq_rear_parking_camera": "wyposażenie: kamera cofania",
+    "eq_electrically_adjustable_passenger_seat": "wyposażenie: elektryczna regulacja fotela pasażera",
+    "eq_lane_assist_lane_change_control": "wyposażenie: asystent pasa ruchu",
+    "eq_acc_adaptive_cruise_control": "wyposażenie: aktywny tempomat (ACC)",
+    "eq_heated_steering_wheel": "wyposażenie: podgrzewana kierownica",
+    "eq_electric_tailgate": "wyposażenie: elektrycznie otwierana klapa bagażnika",
 }
 imp.index = [FEATURE_LABELS.get(c, c.replace("eq_", "wyposażenie: ").replace("_", " ")) for c in imp.index]
 fig, ax = plt.subplots(figsize=(7, 6))
@@ -642,22 +644,93 @@ fig.tight_layout()
 fig.savefig(RESULTS_DIR / "model_comparison_mae.png", dpi=150)
 
 # %% [markdown]
-# ## 7. Zapis modelu i przykład wyceny
+# ## 7. Zapis modelu i analiza scenariuszowa
 
 # %%
-for model, fname in [(lgbm, "lightgbm_model.joblib"), (lgbm_seg, "lightgbm_model_segment.joblib")]:
-    joblib.dump({"model": model, "cat_dtypes": {c: X_train_lgb[c].dtype for c in CAT_COLS},
-                 "columns": list(X_train_lgb.columns)}, RESULTS_DIR / fname, compress=3)
+joblib.dump({"model": lgbm, "cat_dtypes": {c: X_train_lgb[c].dtype for c in CAT_COLS},
+             "columns": list(X_train_lgb.columns)}, RESULTS_DIR / "lightgbm_model.joblib", compress=3)
 
-# Przykład: wycena kilku losowych aut z segmentu salonu (zbiór testowy)
-sample = X_test[seg_test].sample(6, random_state=1)
-example = pd.DataFrame({
-    "marka": sample["vehicle_brand"], "model": sample["vehicle_model"],
-    "rok": (REFERENCE_YEAR - sample["age"]).astype(int), "przebieg [km]": sample["mileage_km"].astype(int),
-    "cena ogłoszenia [PLN]": y_test.loc[sample.index].round(0).astype(int),
-    "wycena modelu [PLN]": np.exp(lgbm.predict(X_test_lgb.loc[sample.index])).round(-2).astype(int),
-})
-example["różnica [%]"] = ((example["wycena modelu [PLN]"] / example["cena ogłoszenia [PLN]"] - 1) * 100).round(1)
-print(example.to_string(index=False))
-example.to_csv(RESULTS_DIR / "example_valuations.csv", index=False, sep=";", decimal=",")
+# Analiza scenariuszowa: wycena przykładowych konfiguracji aut, które klient może zostawić w rozliczeniu.
+# Podajemy kluczowe cechy auta; pozostałe (kolor, napęd, zużycie paliwa, typowe wyposażenie itd.) przyjmujemy
+# jak w typowej ofercie tej samej marki, modelu, generacji i rodzaju paliwa ze zbioru uczącego:
+# dominanta dla cech kategorycznych, mediana dla liczbowych, elementy obecne w co najmniej połowie ofert.
+SCENARIO_COMMON = dict(  # założenia wspólne: auto z polskiego salonu, serwisowane w ASO, wyceniane w salonie
+    seller_type="Authorized Dealer", voivodeship="Dolnośląskie", country_of_origin="Poland",
+    registered_in_poland=1, has_a_registration_number=1, no_accident=1, serviced_at_aso=1,
+)
+SCENARIOS = [
+    ("Skoda Octavia III 2.0 TDI 150 KM, kombi, manualna", dict(
+        vehicle_brand="Skoda", vehicle_model="Octavia", generation="III (2013-)", fuel_type="Diesel",
+        transmission="Manual", body_type="Station wagon", engine_cm3=1968, power_km=150, age=5, mileage_km=150_000)),
+    ("Toyota Corolla E21 1.8 Hybrid 122 KM, kombi, automatyczna", dict(
+        vehicle_brand="Toyota", vehicle_model="Corolla", generation="Seria E21 (2019-)", fuel_type="Hybrid",
+        transmission="Automatic", body_type="Station wagon", engine_cm3=1798, power_km=122, age=3, mileage_km=60_000)),
+    ("Volkswagen Golf VII 1.4 TSI 125 KM, kompakt, manualna", dict(
+        vehicle_brand="Volkswagen", vehicle_model="Golf", generation="VII (2012-2020)", fuel_type="Gasoline",
+        transmission="Manual", body_type="Compact", engine_cm3=1395, power_km=125, age=6, mileage_km=100_000)),
+    ("Kia Sportage IV 1.6 GDI 132 KM, SUV, manualna", dict(
+        vehicle_brand="Kia", vehicle_model="Sportage", generation="IV (2016-2021)", fuel_type="Gasoline",
+        transmission="Manual", body_type="SUV", engine_cm3=1591, power_km=132, age=4, mileage_km=60_000)),
+    ("BMW Seria 3 G20 320d 190 KM, sedan, automatyczna", dict(
+        vehicle_brand="BMW", vehicle_model="Seria 3", generation="G20 (2019-)", fuel_type="Diesel",
+        transmission="Automatic", body_type="Sedan", engine_cm3=1995, power_km=190, age=3, mileage_km=80_000)),
+    ("Opel Astra K 1.6 CDTI 110 KM, kombi, manualna", dict(
+        vehicle_brand="Opel", vehicle_model="Astra", generation="K (2015-2021)", fuel_type="Diesel",
+        transmission="Manual", body_type="Station wagon", engine_cm3=1598, power_km=110, age=7, mileage_km=180_000)),
+]
+MARGIN, PREP_COST = 0.10, 2_000  # założenia ilustracyjne: marżę i koszty przygotowania auta ustala salon
+# Przedział wyceny: 80% ofert ze zbioru testowego miało cenę między wyceną·R_LO a wyceną·R_HI
+R_LO, R_HI = (y_test / pred_test).quantile([0.1, 0.9])
+print(f"Przedział 80%: od {R_LO:.3f} do {R_HI:.3f} wyceny")
+
+
+def scenario_frame(spec: dict) -> tuple[pd.DataFrame, int]:
+    """Jedno auto: cechy podane w spec + typowe wartości pozostałych cech dla podobnych ofert."""
+    keys = ["vehicle_brand", "vehicle_model", "generation", "fuel_type"]
+    comp = X_train[(X_train[keys] == pd.Series({k: spec[k] for k in keys})).all(axis=1)]
+    row = {c: comp[c].mode().iat[0] for c in CAT_COLS}
+    row.update({c: comp[c].median() for c in NUM_COLS if c not in YES_FLAGS})
+    row.update({c: int(comp[c].mean() >= 0.5) for c in YES_FLAGS + EQ_COLS})
+    row.update(SCENARIO_COMMON)
+    row.update(spec)
+    row["mileage_per_year"] = row["mileage_km"] / max(row["age"], 1)
+    row["equipment_count"] = sum(row[c] for c in EQ_COLS)
+    frame = pd.DataFrame([row])[X_train.columns]
+    for c in CAT_COLS:  # te same typy kategorii co w zbiorze uczącym LightGBM
+        frame[c] = frame[c].where(frame[c].isin(X_train_lgb[c].cat.categories)).astype(X_train_lgb[c].dtype)
+    return frame, len(comp)
+
+
+def value(frame: pd.DataFrame) -> float:
+    return float(np.exp(lgbm.predict(frame))[0])
+
+
+scen_rows = []
+for name, spec in SCENARIOS:
+    frame, n_comp = scenario_frame(spec)
+    v = value(frame)
+    v_private = value(frame.assign(seller_type=pd.Categorical(["Private person"], dtype=frame["seller_type"].dtype)))
+    scen_rows.append({
+        "konfiguracja": name, "rok produkcji": REFERENCE_YEAR - spec["age"], "przebieg [km]": spec["mileage_km"],
+        "podobne oferty w zbiorze uczącym": n_comp, "elementy wyposażenia": int(frame["equipment_count"].iat[0]),
+        "wycena modelu [PLN]": round(v, -2),
+        "przedział 80% od [PLN]": round(v * R_LO, -2), "przedział 80% do [PLN]": round(v * R_HI, -2),
+        "wycena przy sprzedaży prywatnej [PLN]": round(v_private, -2),
+        "przykładowa oferta dla klienta [PLN]": round(v * (1 - MARGIN) - PREP_COST, -2),
+    })
+scenarios = pd.DataFrame(scen_rows)
+print(scenarios.to_string(index=False))
+scenarios.to_csv(RESULTS_DIR / "scenarios.csv", index=False, sep=";", decimal=",")
+
+# Ta sama konfiguracja (pierwszy scenariusz) przy różnym wieku i przebiegu
+base_spec = SCENARIOS[0][1]
+GRID_AGES, GRID_KM = [3, 5, 7, 9], [50_000, 100_000, 150_000, 200_000]
+grid = pd.DataFrame(
+    [[round(value(scenario_frame({**base_spec, "age": a, "mileage_km": km})[0]), -2) for km in GRID_KM]
+     for a in GRID_AGES],
+    index=pd.Index([REFERENCE_YEAR - a for a in GRID_AGES], name="rok produkcji"),
+    columns=[f"przebieg {km:,} km".replace(",", " ") for km in GRID_KM],
+)
+print(grid.to_string())
+grid.to_csv(RESULTS_DIR / "scenario_grid.csv", sep=";", decimal=",")
 print(f"Wyniki zapisano w: {RESULTS_DIR}")

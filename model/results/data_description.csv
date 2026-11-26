@@ -1,0 +1,52 @@
+charakterystyka;wartość
+liczba ofert;96870,0
+liczba marek;75,0
+liczba modeli (marka + model);741,0
+skośność ceny;4,57
+skośność log(ceny);0,6
+udział ofert do 300 tys. PLN [%];96,12
+korelacja log(ceny) z wiekiem;-0,6
+korelacja log(ceny) z przebiegiem;-0,47
+korelacja log(ceny) z mocą;0,73
+marka BMW [%];8,4
+marka Ford [%];8,01
+marka Volkswagen [%];7,72
+marka Audi [%];7,71
+marka Skoda [%];6,64
+paliwo Gasoline [%];47,62
+paliwo Diesel [%];44,24
+paliwo Hybrid [%];4,4
+paliwo Gasoline + LPG [%];2,23
+paliwo Electric [%];1,46
+paliwo Gasoline + CNG [%];0,05
+skrzynia Automatic [%];51,86
+skrzynia Manual [%];48,05
+skrzynia brak [%];0,09
+sprzedawca Private person [%];48,14
+sprzedawca Dealer [%];36,11
+sprzedawca Authorized Dealer [%];15,75
+nadwozie SUV [%];30,82
+nadwozie Station wagon [%];19,82
+nadwozie Sedan [%];14,89
+nadwozie Compact [%];14,43
+nadwozie Minivan [%];7,52
+nadwozie City cars [%];6,48
+nadwozie Coupe [%];3,32
+nadwozie Small cars [%];2,17
+nadwozie Cabriolet [%];0,55
+braki: generation [%];31,1
+braki: drive_type [%];14,08
+braki: color_type [%];28,64
+braki: country_of_origin [%];27,8
+braki: fuel_city_l100 [%];44,04
+mediana ceny, wiek 0 [PLN];239950,0
+mediana ceny, wiek 1 [PLN];182950,0
+mediana ceny, wiek 2 [PLN];139000,0
+mediana ceny, wiek 3 [PLN];118000,0
+mediana ceny, wiek 4 [PLN];94900,0
+mediana ceny, wiek 5 [PLN];81500,0
+mediana ceny, wiek 6 [PLN];74500,0
+mediana ceny, wiek 7 [PLN];64900,0
+mediana ceny, wiek 8 [PLN];54900,0
+mediana ceny, wiek 9 [PLN];46500,0
+mediana ceny, wiek 10 [PLN];40000,0
