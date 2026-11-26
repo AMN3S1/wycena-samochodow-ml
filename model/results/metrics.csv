@@ -1,6 +1,7 @@
 model;MAE [PLN];RMSE [PLN];MAPE [%];MdAPE [%];R2;czas uczenia [s]
-Mediana (marka+model);31120,95;60725,12;67,26;36,52;0,52;0,08
-Regresja liniowa (Ridge);9282,37;24064,38;15,08;9,85;0,93;12,37
-HistGradientBoosting;8040,35;20776,56;13,2;8,34;0,94;34,83
-LightGBM (parametry wyjściowe);7500,4;18408,6;12,71;8,04;0,96;10,54
-LightGBM (po strojeniu);7090,49;17889,28;12,34;7,65;0,96;35,85
+Mediana (marka+model);31120,95;60725,12;67,26;36,52;0,52;0,06
+Regresja grzbietowa (Ridge);9280,92;24175,2;15,06;9,82;0,92;12,37
+Las losowy;8519,18;23311,23;14,32;8,83;0,93;120,75
+HistGradientBoosting;8040,35;20776,56;13,2;8,34;0,94;32,79
+LightGBM (parametry wyjściowe);7500,4;18408,6;12,71;8,04;0,96;11,41
+LightGBM (po strojeniu);7090,49;17889,28;12,34;7,65;0,96;37,89

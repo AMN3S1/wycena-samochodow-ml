@@ -12,7 +12,8 @@
 #    i usunięcie duplikatów ogłoszeń.
 # 2. Inżynieria cech (wiek, przebieg, moc, pojemność, województwo, liczba elementów wyposażenia...).
 # 3. Podział na zbiór uczący i testowy (80/20).
-# 4. Modele: model naiwny (mediana), regresja liniowa (Ridge), HistGradientBoosting, LightGBM
+# 4. Modele: model naiwny (mediana), regresja grzbietowa (Ridge, λ dobrane 5-krotną walidacją krzyżową),
+#    las losowy, HistGradientBoosting, LightGBM
 #    (LightGBM: strojenie hiperparametrów i 5-krotna walidacja krzyżowa na zbiorze uczącym).
 # 5. Ocena na zbiorze testowym: MAE, RMSE, MAPE, R².
 #
@@ -34,11 +35,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import KFold, train_test_split
+from sklearn.model_selection import GridSearchCV, KFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
@@ -257,7 +258,12 @@ pred = pred.fillna(X_test["vehicle_brand"].map(med_b)).fillna(y_train_log.median
 predictions["Mediana (marka+model)"] = np.exp(pred.values)
 results.append(evaluate("Mediana (marka+model)", y_test, predictions["Mediana (marka+model)"], time.time() - t))
 
-# 4.1 Regresja liniowa z regularyzacją (Ridge), zmienne kategoryczne -> one-hot
+# 4.1 Regresja grzbietowa (Ridge), zmienne kategoryczne -> one-hot, cechy liczbowe standaryzowane.
+# Parametr regularyzacji λ (w scikit-learn: alpha) dobieramy 5-krotną walidacją krzyżową na zbiorze
+# uczącym: wybieramy wartość o najmniejszym średnim błędzie średniokwadratowym log(ceny).
+# Przekształcenia (one-hot, mediany, standaryzacja) są częścią potoku, więc w każdym podziale
+# wyznacza się je tylko na części uczącej.
+RIDGE_ALPHAS = np.logspace(-2, 3, 11)  # 0,01 ... 1000
 linear = Pipeline([
     ("prep", ColumnTransformer([
         ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=5), CAT_COLS),
@@ -267,14 +273,50 @@ linear = Pipeline([
         ]), NUM_COLS),
         ("eq", "passthrough", EQ_COLS),
     ])),
-    ("model", Ridge(alpha=1.0)),
+    ("model", Ridge()),
 ])
-t = time.time()
-linear.fit(X_train, y_train_log)
-predictions["Regresja liniowa (Ridge)"] = np.exp(linear.predict(X_test))
-results.append(evaluate("Regresja liniowa (Ridge)", y_test, predictions["Regresja liniowa (Ridge)"], time.time() - t))
+ridge_search = GridSearchCV(
+    linear, {"model__alpha": RIDGE_ALPHAS}, scoring="neg_mean_squared_error",
+    cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE), n_jobs=4,
+)
+ridge_search.fit(X_train, y_train_log)  # po wyborze λ model jest uczony ponownie na całym zbiorze uczącym
+ridge_cv = pd.DataFrame({
+    "lambda (alpha)": RIDGE_ALPHAS,
+    "MSE log(ceny) w CV – średnia": -ridge_search.cv_results_["mean_test_score"],
+    "MSE log(ceny) w CV – odch. std.": ridge_search.cv_results_["std_test_score"],
+})
+ridge_cv.to_csv(RESULTS_DIR / "ridge_alpha_cv.csv", index=False, sep=";", decimal=",", float_format="%.5f")
+ridge_alpha = ridge_search.best_params_["model__alpha"]
+print(ridge_cv.to_string(index=False))
+print(f"Ridge: wybrane λ = {ridge_alpha:g}")
+if ridge_alpha in (RIDGE_ALPHAS[0], RIDGE_ALPHAS[-1]):
+    print("Uwaga: wybrane λ leży na brzegu siatki – warto ją rozszerzyć.")
+linear = ridge_search.best_estimator_
+predictions["Regresja grzbietowa (Ridge)"] = np.exp(linear.predict(X_test))
+results.append(evaluate("Regresja grzbietowa (Ridge)", y_test, predictions["Regresja grzbietowa (Ridge)"],
+                        ridge_search.refit_time_))
 
-# 4.2 HistGradientBoosting (scikit-learn), kategorie zakodowane porządkowo
+# 4.2 Las losowy (Breiman, 2001). Parametry zalecane dla regresji (Hastie i in., 2009, s. 592):
+# w każdym podziale losowana jest 1/3 cech, a liść musi zawierać co najmniej 5 obserwacji.
+# Cechy kategoryczne kodujemy liczbami w kolejności rosnącej średniej log(ceny) w zbiorze uczącym –
+# przy błędzie kwadratowym taki porządek pozwala drzewu znaleźć najlepszy podział cechy
+# kategorycznej (Hastie i in., 2009, s. 310). Kategorie nieznane w zbiorze uczącym -> brak danych
+# (las losowy w scikit-learn obsługuje braki danych).
+RF_PARAMS = dict(n_estimators=300, max_features=1 / 3, min_samples_leaf=5)
+X_train_rf, X_test_rf = X_train.copy(), X_test.copy()
+for c in CAT_COLS:
+    order = y_train_log.groupby(X_train[c]).mean().rank(method="first")
+    X_train_rf[c] = X_train[c].map(order).astype(float)
+    X_test_rf[c] = X_test[c].map(order).astype(float)
+rf = RandomForestRegressor(**RF_PARAMS, n_jobs=-1, random_state=RANDOM_STATE)
+t = time.time()
+rf.fit(X_train_rf, y_train_log)
+rf_seconds = time.time() - t
+predictions["Las losowy"] = np.exp(rf.predict(X_test_rf))
+results.append(evaluate("Las losowy", y_test, predictions["Las losowy"], rf_seconds))
+del rf  # las zajmuje dużo pamięci, a w dalszych krokach nie jest potrzebny
+
+# 4.3 HistGradientBoosting (scikit-learn), kategorie zakodowane porządkowo
 hgb = Pipeline([
     ("prep", ColumnTransformer([
         ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1,
@@ -297,7 +339,7 @@ hgb.fit(X_train_hgb, y_train_log)
 predictions["HistGradientBoosting"] = np.exp(hgb.predict(X_test_hgb))
 results.append(evaluate("HistGradientBoosting", y_test, predictions["HistGradientBoosting"], time.time() - t))
 
-# 4.3 LightGBM – gradient boosting z natywną obsługą wielu kategorii (np. 1 000+ modeli aut)
+# 4.4 LightGBM – gradient boosting z natywną obsługą wielu kategorii (np. 1 000+ modeli aut)
 X_train_lgb, X_test_lgb = X_train.copy(), X_test.copy()
 for c in CAT_COLS:
     cats = pd.CategoricalDtype(sorted(X_train[c].unique()))
@@ -341,7 +383,7 @@ def cv_lightgbm(params: dict, X_cv: pd.DataFrame, y_cv_log: pd.Series, n_splits:
     return pd.DataFrame(rows).rename(columns={"model": "podział"})
 
 
-# 4.3a Strojenie hiperparametrów: losowe przeszukiwanie, każda konfiguracja oceniana w 5-krotnej CV.
+# 4.4a Strojenie hiperparametrów: losowe przeszukiwanie, każda konfiguracja oceniana w 5-krotnej CV.
 # Dla szybkości przeszukiwanie używa learning_rate=0.1; model końcowy uczony jest z mniejszym krokiem.
 TUNING_SPACE = {
     "num_leaves": [63, 127, 255, 511],
@@ -375,7 +417,7 @@ if RUN_TUNING:
             RESULTS_DIR / "tuning_results.csv", index=False, sep=";", decimal=",")
     print(pd.DataFrame(tuning_rows).sort_values("MAPE [%]").head(10).to_string(index=False))
 
-# 4.3b Walidacja krzyżowa i model końcowy
+# 4.4b Walidacja krzyżowa i model końcowy
 cv_tables = {}
 
 
@@ -401,7 +443,7 @@ for name, model in [("LightGBM (parametry wyjściowe)", lgbm_mvp), ("LightGBM (p
     predictions[name] = np.exp(model.predict(X_test_lgb))
     results.append(evaluate(name, y_test, predictions[name], model.fit_seconds_))
 
-# 4.4 Wariant dla salonu: auta nieuszkodzone, nie starsze niż 15 lat.
+# 4.5 Wariant dla salonu: auta nieuszkodzone, nie starsze niż 15 lat.
 # Ten sam podział na zbiór uczący i testowy – segment to podzbiór obu części.
 SEGMENT_MAX_AGE = 15
 

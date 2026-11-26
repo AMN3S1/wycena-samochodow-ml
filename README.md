@@ -29,19 +29,22 @@ pip install -r model/requirements.txt
 python model/mvp_model.py
 ```
 
-Pełne uruchomienie trwa około 12 minut. Wyniki zapisywane są w `model/results/`. Strojenie hiperparametrów (około 40 minut) jest domyślnie wyłączone, ponieważ wybrane wartości zapisano w kodzie; włącza je zmienna środowiskowa `RUN_TUNING=1`.
+Pełne uruchomienie trwa około 15 minut. Wyniki zapisywane są w `model/results/`. Strojenie hiperparametrów (około 40 minut) jest domyślnie wyłączone, ponieważ wybrane wartości zapisano w kodzie; włącza je zmienna środowiskowa `RUN_TUNING=1`.
 
 ## Wyniki (zbiór testowy, 36 926 ofert)
 
 | Model | MAE [PLN] | RMSE [PLN] | MAPE [%] | R² |
 |---|---|---|---|---|
 | Model naiwny (mediana dla marki i modelu) | 31 121 | 60 725 | 67,3 | 0,52 |
-| Regresja liniowa Ridge | 9 282 | 24 064 | 15,1 | 0,93 |
+| Regresja grzbietowa (Ridge, λ dobrane walidacją krzyżową) | 9 281 | 24 175 | 15,1 | 0,92 |
+| Las losowy | 8 519 | 23 311 | 14,3 | 0,93 |
 | HistGradientBoosting | 8 040 | 20 777 | 13,2 | 0,94 |
 | LightGBM, parametry wyjściowe | 7 500 | 18 409 | 12,7 | 0,96 |
 | **LightGBM po strojeniu** | **7 090** | **17 889** | **12,3** | **0,96** |
 
 W segmencie odpowiadającym zadaniu salonu (auta nieuszkodzone, nie starsze niż 15 lat; 76,5% ofert) MAPE modelu wynosi 9,3%.
+
+Parametr regularyzacji λ regresji grzbietowej dobierany jest 5-krotną walidacją krzyżową na zbiorze uczącym (wybrane λ = 0,32; błąd dla każdej wartości w `model/results/ridge_alpha_cv.csv`). Las losowy: 300 drzew, 1/3 cech losowana w każdym podziale, co najmniej 5 obserwacji w liściu.
 
 ### Porównanie modeli
 
