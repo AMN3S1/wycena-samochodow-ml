@@ -29,30 +29,33 @@ pip install -r model/requirements.txt
 python model/mvp_model.py
 ```
 
-Pełne uruchomienie trwa około 10 minut. Wyniki zapisywane są w `model/results/`. Strojenie hiperparametrów (około 35 minut) jest domyślnie wyłączone, ponieważ wybrane wartości zapisano w kodzie; włącza je zmienna środowiskowa `RUN_TUNING=1`.
+Pełne uruchomienie trwa około 16 minut. Wyniki zapisywane są w `model/results/`. Dobór hiperparametrów wszystkich klas modeli trwa łącznie kilka godzin, dlatego jest domyślnie wyłączony, a wybrane wartości są wczytywane z `model/results/best_params.json`. Włącza go zmienna środowiskowa `RUN_TUNING=1` (wszystkie klasy) albo lista klas, np. `RUN_TUNING=ridge,rf`.
 
-## Dane po przygotowaniu
+## Procedura
 
-96 870 ofert aut używanych, nieuszkodzonych, z lat 2013–2023 (po usunięciu wartości błędnych i 527 duplikatów ogłoszeń); podział losowy 80/20: 77 496 ofert uczących i 19 374 testowe. Szczegóły filtrowania: `model/results/data_filtering.csv`.
+1. Filtrowanie według stałych reguł i usunięcie duplikatów ogłoszeń: 96 870 ofert aut używanych, nieuszkodzonych, z lat 2013–2023 (`data_filtering.csv`).
+2. Wydzielenie zbioru testowego (20%, 19 374 oferty). Analiza danych obejmuje wyłącznie zbiór uczący (77 496 ofert).
+3. Dobór hiperparametrów w każdej klasie modeli: 5-krotna walidacja krzyżowa na zbiorze uczącym, kryterium RMSE w złotych (`tuning_*.csv`).
+4. Porównanie najlepszych modeli z poszczególnych klas na tych samych podziałach i według tego samego kryterium (`cv_comparison.csv`, `cv_folds.csv`).
+5. Uczenie wybranego modelu na całym zbiorze uczącym i jednokrotna ocena na zbiorze testowym (`metrics.csv`, `error_by_group.csv`, `margin_risk.csv`).
+6. Interpretacja modelu i analiza scenariuszowa (`feature_importance_top20.csv`, `what_if.csv`, `scenarios.csv`, `scenario_grid.csv`).
 
-## Wyniki (zbiór testowy, 19 374 oferty)
+Uzupełnianie braków, standaryzacja i kodowanie kategorii są częścią modelu, więc w każdym podziale walidacji krzyżowej są dopasowywane od nowa, wyłącznie na jego części uczącej.
 
-| Model | R² | RMSE [PLN] | MAE [PLN] | MAPE [%] |
+## Wyniki
+
+Walidacja krzyżowa na zbiorze uczącym (średnia ± odchylenie standardowe z pięciu podziałów):
+
+| Model | RMSE [PLN] | R² | MAE [PLN] | MAPE [%] |
 |---|---|---|---|---|
-| Model naiwny (mediana dla marki i modelu) | 0,684 | 56 438 | 30 718 | 29,7 |
-| Regresja grzbietowa (Ridge, λ dobrane walidacją krzyżową) | 0,930 | 26 562 | 11 565 | 10,2 |
-| Las losowy | 0,925 | 27 524 | 11 048 | 9,7 |
-| HistGradientBoosting | 0,930 | 26 516 | 10 324 | 9,0 |
-| LightGBM, parametry wyjściowe | 0,943 | 23 976 | 9 612 | 8,5 |
-| **LightGBM po strojeniu** | **0,945** | **23 482** | **9 178** | **8,2** |
+| Regresja grzbietowa | 28 644 ± 2 254 | 0,923 ± 0,013 | 11 760 ± 244 | 10,49 ± 0,16 |
+| Las losowy | 27 480 ± 2 888 | 0,928 ± 0,016 | 10 849 ± 189 | 9,74 ± 0,15 |
+| HistGradientBoosting | 26 162 ± 2 021 | 0,935 ± 0,011 | 10 099 ± 160 | 8,91 ± 0,16 |
+| **LightGBM** | **24 287 ± 1 984** | **0,944 ± 0,010** | **9 600 ± 169** | **8,68 ± 0,16** |
 
-Wycena 72,3% aut ze zbioru testowego różni się od ceny ofertowej o nie więcej niż 10%. Błąd w grupach aut (wiek, przedział wyceny, typ nadwozia, rodzaj paliwa, marka, typ sprzedawcy) zawiera `model/results/error_by_group.csv`, a wyceny przykładowych konfiguracji aut – `model/results/scenarios.csv` i `scenario_grid.csv`.
+Model końcowy, LightGBM, na zbiorze testowym (19 374 oferty): **RMSE 22 378 zł, R² 0,950, MAE 9 206 zł, MAPE 8,3%**. Wycena 71,9% aut różni się od ceny ofertowej o nie więcej niż 10%.
 
-Parametr regularyzacji λ regresji grzbietowej dobierany jest 5-krotną walidacją krzyżową na zbiorze uczącym (wybrane λ = 0,32; błąd dla każdej wartości w `model/results/ridge_alpha_cv.csv`). Las losowy: 300 drzew, 1/3 cech losowana w każdym podziale, co najmniej 5 obserwacji w liściu. Hiperparametry LightGBM dobrano przeszukiwaniem losowym (30 konfiguracji, 5-krotna walidacja krzyżowa, kryterium MAPE; `model/results/tuning_results.csv`).
-
-### Porównanie modeli
-
-![Średni błąd bezwzględny modeli na zbiorze testowym](model/results/model_comparison_mae.png)
+![RMSE modeli w walidacji krzyżowej](model/results/model_comparison_rmse.png)
 
 ### Cena rzeczywista a przewidywana
 
@@ -62,7 +65,7 @@ Każdy punkt to jedna oferta ze zbioru testowego (skala logarytmiczna); im bliż
 
 ### Najważniejsze cechy
 
-Udział cech w redukcji błędu modelu LightGBM. Najważniejsze są moc silnika, rodzaj skrzyni biegów, model, wiek, generacja i przebieg.
+Udział cech w redukcji błędu modelu LightGBM. Najważniejsze są moc silnika, rodzaj skrzyni biegów, wiek, model, generacja i przebieg.
 
 ![20 najważniejszych cech modelu LightGBM](model/results/feature_importance.png)
 

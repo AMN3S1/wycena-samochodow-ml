@@ -1,7 +1,2 @@
-model;R2;RMSE [PLN];MAE [PLN];MAPE [%];MdAPE [%];czas uczenia [s]
-Mediana (marka+model);0,6839;56437,81;30718,14;29,69;22,24;0,04
-Regresja grzbietowa (Ridge);0,93;26562,1;11565,33;10,2;7,54;8,49
-Las losowy;0,9248;27524,11;11047,63;9,7;7,08;66,66
-HistGradientBoosting;0,9302;26516,22;10324,32;8,99;6,51;24,99
-LightGBM (parametry wyjściowe);0,943;23975,97;9611,78;8,49;6,18;11,32
-LightGBM (po strojeniu);0,9453;23482,1;9178,05;8,22;5,89;26,32
+model;liczba ofert;RMSE [PLN];R2;MAE [PLN];MAPE [%];MdAPE [%]
+LightGBM;19374;22378,3136;0,9503;9205,542;8,3467;6,0203

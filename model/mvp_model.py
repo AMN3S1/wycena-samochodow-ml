@@ -1,5 +1,5 @@
 # %% [markdown]
-# # Model wyceny samochodów używanych – wersja MVP
+# # Model wyceny samochodów używanych
 #
 # Praca inżynierska: „Opracowanie modelu wyceny samochodów używanych na potrzeby
 # salonów samochodowych z wykorzystaniem uczenia maszynowego”.
@@ -13,23 +13,34 @@
 # Kroki:
 # 1. Wczytanie danych, filtrowanie (tylko samochody używane, ceny w PLN, usunięcie wartości skrajnych,
 #    zakres pracy: auta nieuszkodzone do MAX_AGE lat) i usunięcie duplikatów ogłoszeń.
-# 2. Inżynieria cech (wiek, przebieg, moc, pojemność, województwo, liczba elementów wyposażenia...).
-# 3. Podział na zbiór uczący i testowy (80/20).
-# 4. Modele: model naiwny (mediana), regresja grzbietowa (Ridge, λ dobrane 5-krotną walidacją krzyżową),
-#    las losowy, HistGradientBoosting, LightGBM
-#    (LightGBM: strojenie hiperparametrów i 5-krotna walidacja krzyżowa na zbiorze uczącym).
-# 5. Ocena na zbiorze testowym: R², RMSE, MAE, MAPE; błąd w grupach aut (wiek, wycena, nadwozie, marka...).
-# 6. Interpretacja: ważność cech, zmiana wyceny po zmianie jednej cechy.
-# 7. Analiza scenariuszowa: wycena przykładowych konfiguracji aut.
+# 2. Budowa cech (wiek, przebieg, moc, pojemność, województwo, liczba elementów wyposażenia...).
+#    Kroki 1–2 to stałe reguły liczone osobno dla każdej oferty – nie uczą się parametrów z danych.
+# 3. Podział na zbiór uczący i testowy (80/20) – przed analizą danych.
+# 4. Opis danych: wyłącznie zbiór uczący.
+# 5. Modele: regresja grzbietowa, las losowy, HistGradientBoosting, LightGBM.
+#    a) w każdej klasie modeli hiperparametry dobiera 5-krotna walidacja krzyżowa na zbiorze uczącym,
+#    b) najlepsze modele z poszczególnych klas porównuje się na tych samych podziałach,
+#    c) w obu krokach kryterium jest jedno: średni RMSE w złotych (na tych samych danych minimalizacja
+#       RMSE jest równoważna maksymalizacji R²); MAE i MAPE mają charakter pomocniczy.
+#    Wszystkie przekształcenia uczące się parametrów z danych (uzupełnianie braków, standaryzacja,
+#    kodowanie kategorii, łączenie rzadkich kategorii) są częścią modelu, więc w każdym podziale
+#    dopasowuje się je od nowa, wyłącznie na jego części uczącej.
+# 6. Jednokrotna ocena modelu końcowego na zbiorze testowym: R², RMSE, MAE, MAPE; błąd w grupach aut.
+# 7. Interpretacja: ważność cech, zmiana wyceny po zmianie jednej cechy.
+# 8. Analiza scenariuszowa: wycena przykładowych konfiguracji aut.
 #
 # Uruchomienie: `python mvp_model.py` (lub komórka po komórce w VS Code / Jupyter).
-# Strojenie hiperparametrów jest domyślnie wyłączone (trwa kilkadziesiąt minut); włącza je
-# zmienna środowiskowa RUN_TUNING=1 albo ustawienie RUN_TUNING = True poniżej.
+# Dobór hiperparametrów jest domyślnie wyłączony (trwa kilka godzin), a wybrane wartości są wczytywane
+# z results/best_params.json. Włącza go zmienna środowiskowa RUN_TUNING: "1" (wszystkie klasy modeli)
+# albo lista klas, np. RUN_TUNING=ridge,rf,hgb,lgbm.
+#
 # Wymagane biblioteki: pandas, numpy, scikit-learn, lightgbm, matplotlib, joblib.
 
 # %%
+import json
 import os
 import re
+import sys
 import time
 import warnings
 from pathlib import Path
@@ -39,12 +50,13 @@ import lightgbm as lgb
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, RegressorMixin, TransformerMixin, clone
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import GridSearchCV, KFold, train_test_split
+from sklearn.model_selection import KFold, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
@@ -53,14 +65,20 @@ BASE_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.
 DATA_PATH = BASE_DIR.parent / "otomoto_offers_eng_23-04-2023.csv"
 RESULTS_DIR = BASE_DIR / "results"
 RESULTS_DIR.mkdir(exist_ok=True)
+BEST_PARAMS_PATH = RESULTS_DIR / "best_params.json"
 
 RANDOM_STATE = 42
 N_SPLITS = 5  # liczba podziałów w walidacji krzyżowej
-RUN_TUNING = os.environ.get("RUN_TUNING", "0") == "1"  # losowe przeszukiwanie hiperparametrów LightGBM
-N_TUNING_TRIALS = 30
+MODEL_KEYS = ["ridge", "rf", "hgb", "lgbm"]
+_tuning = os.environ.get("RUN_TUNING", "0")
+TUNE = MODEL_KEYS if _tuning == "1" else [k for k in MODEL_KEYS if k in _tuning.split(",")]
+TUNE_ONLY = os.environ.get("TUNE_ONLY", "0") == "1"  # zakończ po doborze hiperparametrów
+N_TRIALS = 30  # liczba losowanych konfiguracji w przeszukiwaniu losowym (HistGradientBoosting, LightGBM)
+N_JOBS = int(os.environ.get("N_JOBS", "-1"))  # liczba wątków (-1: wszystkie)
+MAIN_METRIC = "RMSE [PLN]"  # kryterium doboru hiperparametrów i wyboru modelu końcowego
 warnings.filterwarnings("ignore", message=".*eval_set.*")  # LightGBM >= 4.7: ostrzeżenie o nazwie argumentu
 REFERENCE_YEAR = 2023  # rok pobrania ofert – od niego liczymy wiek auta
-MAX_AGE = 10  # zakres pracy: auta nie starsze niż 10 lat (granica przyjmowania aut w rozliczeniu)
+MAX_AGE = 10  # zakres pracy: auta nie starsze niż 10 lat
 
 # %% [markdown]
 # ## 1. Wczytanie i filtrowanie danych
@@ -138,7 +156,7 @@ pd.concat([filter_log, pd.DataFrame([
 ], columns=filter_log.columns)]).to_csv(RESULTS_DIR / "data_filtering.csv", index=False, sep=";")
 
 # %% [markdown]
-# ## 2. Inżynieria cech
+# ## 2. Budowa cech
 
 # %%
 VOIVODESHIPS = [
@@ -192,6 +210,7 @@ NUM_COLS = [
     "fuel_city_l100", "number_of_doors", "number_of_seats", "equipment_count",
 ] + YES_FLAGS
 EQ_COLS = list(equip.columns)
+del df_raw  # dalej niepotrzebne, a zajmuje dużo pamięci
 
 for c in CAT_COLS:
     df[c] = df[c].fillna("brak").astype(str)
@@ -201,67 +220,10 @@ y = df["price"].astype(float)
 y_log = np.log(y)  # modelujemy log(ceny) – rozkład cen jest silnie prawostronnie skośny
 
 # %% [markdown]
-# ## 2a. Opis danych: statystyki, rozkład cen, cena a wiek auta
-
-# %%
-summary = df[["price", "age", "mileage_km", "power_km", "engine_cm3", "equipment_count"]].describe(
-    percentiles=[0.25, 0.5, 0.75]).T
-summary.insert(0, "braki [%]", df[summary.index].isna().mean() * 100)
-print(summary.round(1).to_string())
-summary.round(1).to_csv(RESULTS_DIR / "data_summary.csv", sep=";", decimal=",")
-
-# Rozkład cen: skala liniowa (ucięta na 300 tys. PLN) i logarytmiczna
-fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-axes[0].hist(y[y <= 300_000] / 1000, bins=60, color="#2a6fb0")
-axes[0].set(xlabel="Cena [tys. PLN]", ylabel="Liczba ofert",
-            title="Ceny do 300 tys. PLN (" + f"{(y <= 300_000).mean() * 100:.1f}".replace(".", ",") + "% ofert)")
-axes[1].hist(np.log10(y), bins=60, color="#2a6fb0")
-ticks = [t for t in [2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_500_000] if t >= y.min()]
-axes[1].set_xticks(np.log10(ticks))
-axes[1].set_xticklabels([f"{v // 1000}" for v in ticks])
-axes[1].set(xlabel="Cena [tys. PLN], skala logarytmiczna", ylabel="Liczba ofert", title="Ceny w skali logarytmicznej")
-fig.tight_layout()
-fig.savefig(RESULTS_DIR / "price_distribution.png", dpi=150)
-
-# Wybrane charakterystyki zbioru (do opisu danych w pracy)
-log_price = np.log(df["price"])
-top_brands = df["vehicle_brand"].value_counts(normalize=True).head(5) * 100
-description = {
-    "liczba ofert": len(df),
-    "liczba marek": df["vehicle_brand"].nunique(),
-    "liczba modeli (marka + model)": df.groupby(["vehicle_brand", "vehicle_model"]).ngroups,
-    "skośność ceny": df["price"].skew(),
-    "skośność log(ceny)": log_price.skew(),
-    "udział ofert do 300 tys. PLN [%]": (df["price"] <= 300_000).mean() * 100,
-    "korelacja log(ceny) z wiekiem": log_price.corr(df["age"]),
-    "korelacja log(ceny) z przebiegiem": log_price.corr(df["mileage_km"]),
-    "korelacja log(ceny) z mocą": log_price.corr(df["power_km"]),
-    **{f"marka {b} [%]": v for b, v in top_brands.items()},
-    **{f"paliwo {k} [%]": v for k, v in (df["fuel_type"].value_counts(normalize=True) * 100).items()},
-    **{f"skrzynia {k} [%]": v for k, v in (df["transmission"].value_counts(normalize=True) * 100).items()},
-    **{f"sprzedawca {k} [%]": v for k, v in (df["seller_type"].value_counts(normalize=True) * 100).items()},
-    **{f"nadwozie {k} [%]": v for k, v in (df["body_type"].value_counts(normalize=True) * 100).items()},
-    **{f"braki: {c} [%]": (df[c] == "brak").mean() * 100
-       for c in ["generation", "drive_type", "color_type", "country_of_origin"]},
-    "braki: fuel_city_l100 [%]": df["fuel_city_l100"].isna().mean() * 100,
-    **{f"mediana ceny, wiek {a} [PLN]": df.loc[df["age"] == a, "price"].median() for a in range(0, MAX_AGE + 1)},
-}
-description = pd.Series(description, name="wartość").round(2)
-print(description.to_string())
-description.rename_axis("charakterystyka").to_csv(RESULTS_DIR / "data_description.csv", sep=";", decimal=",")
-
-# Cena a wiek auta: mediana i rozstęp międzykwartylowy
-by_age = df.groupby("age")["price"].quantile([0.25, 0.5, 0.75]).unstack() / 1000
-fig, ax = plt.subplots(figsize=(7, 3.8))
-ax.fill_between(by_age.index, by_age[0.25], by_age[0.75], color="#2a6fb0", alpha=0.25, label="kwartyl 1–3")
-ax.plot(by_age.index, by_age[0.5], color="#2a6fb0", marker="o", ms=3, label="mediana")
-ax.set(xlabel="Wiek auta [lata]", ylabel="Cena [tys. PLN]", title="Cena ofertowa a wiek auta", ylim=(0, None))
-ax.legend()
-fig.tight_layout()
-fig.savefig(RESULTS_DIR / "price_vs_age.png", dpi=150)
-
-# %% [markdown]
 # ## 3. Podział na zbiór uczący i testowy
+#
+# Zbiór testowy wydzielamy przed analizą danych, aby żadna decyzja (wybór cech, przekształcenie ceny,
+# dobór modelu) nie opierała się na informacjach, które z niego pochodzą.
 
 # %%
 X_train, X_test, y_train_log, y_test_log = train_test_split(
@@ -271,164 +233,254 @@ y_train, y_test = np.exp(y_train_log), np.exp(y_test_log)
 print(f"Zbiór uczący: {len(X_train):,}, testowy: {len(X_test):,}")
 
 # %% [markdown]
-# ## 4. Modele
+# ## 4. Opis danych (zbiór uczący): statystyki, rozkład cen, cena a wiek auta
+
+# %%
+train = df.loc[X_train.index]  # analiza obejmuje wyłącznie zbiór uczący
+price = train["price"]
+summary = train[["price", "age", "mileage_km", "power_km", "engine_cm3", "equipment_count"]].describe(
+    percentiles=[0.25, 0.5, 0.75]).T
+summary.insert(0, "braki [%]", train[summary.index].isna().mean() * 100)
+print(summary.round(1).to_string())
+summary.round(1).to_csv(RESULTS_DIR / "data_summary.csv", sep=";", decimal=",")
+
+# Rozkład cen: skala liniowa (ucięta na 300 tys. PLN) i logarytmiczna
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
+axes[0].hist(price[price <= 300_000] / 1000, bins=60, color="#2a6fb0")
+axes[0].set(xlabel="Cena [tys. PLN]", ylabel="Liczba ofert",
+            title="Ceny do 300 tys. PLN (" + f"{(price <= 300_000).mean() * 100:.1f}".replace(".", ",") + "% ofert)")
+axes[1].hist(np.log10(price), bins=60, color="#2a6fb0")
+ticks = [t for t in [2_000, 5_000, 10_000, 20_000, 50_000, 100_000, 200_000, 500_000, 1_500_000] if t >= price.min()]
+axes[1].set_xticks(np.log10(ticks))
+axes[1].set_xticklabels([f"{v // 1000}" for v in ticks])
+axes[1].set(xlabel="Cena [tys. PLN], skala logarytmiczna", ylabel="Liczba ofert", title="Ceny w skali logarytmicznej")
+fig.tight_layout()
+fig.savefig(RESULTS_DIR / "price_distribution.png", dpi=150)
+
+# Wybrane charakterystyki zbioru (do opisu danych w pracy)
+log_price = np.log(train["price"])
+top_brands = train["vehicle_brand"].value_counts(normalize=True).head(5) * 100
+description = {
+    "liczba ofert": len(train),
+    "liczba marek": train["vehicle_brand"].nunique(),
+    "liczba modeli (marka + model)": train.groupby(["vehicle_brand", "vehicle_model"]).ngroups,
+    "skośność ceny": train["price"].skew(),
+    "skośność log(ceny)": log_price.skew(),
+    "udział ofert do 300 tys. PLN [%]": (train["price"] <= 300_000).mean() * 100,
+    "korelacja log(ceny) z wiekiem": log_price.corr(train["age"]),
+    "korelacja log(ceny) z przebiegiem": log_price.corr(train["mileage_km"]),
+    "korelacja log(ceny) z mocą": log_price.corr(train["power_km"]),
+    **{f"marka {b} [%]": v for b, v in top_brands.items()},
+    **{f"paliwo {k} [%]": v for k, v in (train["fuel_type"].value_counts(normalize=True) * 100).items()},
+    **{f"skrzynia {k} [%]": v for k, v in (train["transmission"].value_counts(normalize=True) * 100).items()},
+    **{f"sprzedawca {k} [%]": v for k, v in (train["seller_type"].value_counts(normalize=True) * 100).items()},
+    **{f"nadwozie {k} [%]": v for k, v in (train["body_type"].value_counts(normalize=True) * 100).items()},
+    **{f"braki: {c} [%]": (train[c] == "brak").mean() * 100
+       for c in ["generation", "drive_type", "color_type", "country_of_origin"]},
+    "braki: fuel_city_l100 [%]": train["fuel_city_l100"].isna().mean() * 100,
+    **{f"mediana ceny, wiek {a} [PLN]": train.loc[train["age"] == a, "price"].median() for a in range(0, MAX_AGE + 1)},
+}
+description = pd.Series(description, name="wartość").round(2)
+print(description.to_string())
+description.rename_axis("charakterystyka").to_csv(RESULTS_DIR / "data_description.csv", sep=";", decimal=",")
+
+# Czy logarytmowanie ceny jest uzasadnione? W grupach aut tej samej marki, modelu, generacji i wieku
+# porównujemy odchylenie standardowe ceny ze średnią ceną. Jeżeli rośnie ono w przybliżeniu proporcjonalnie
+# do średniej (nachylenie w skali log-log bliskie 1), logarytm stabilizuje wariancję.
+MIN_CARS = 30
+spread = train.assign(log_price=log_price).groupby(["vehicle_brand", "vehicle_model", "generation", "age"]).agg(
+    oferty=("price", "size"), srednia=("price", "mean"), odch=("price", "std"), odch_log=("log_price", "std"))
+spread = spread[spread["oferty"] >= MIN_CARS]
+slope = np.polyfit(np.log(spread["srednia"]), np.log(spread["odch"]), 1)[0]
+print(f"Grupy z co najmniej {MIN_CARS} ofertami: {len(spread)} ({spread['oferty'].sum():,} ofert); "
+      f"nachylenie log(odchylenia) względem log(średniej): {slope:.2f}")
+log_check = spread.groupby(pd.qcut(spread["srednia"], 5, labels=[f"{i}. piąta część grup" for i in range(1, 6)]), observed=True).agg(
+    **{"liczba grup": ("srednia", "size"), "średnia cena – mediana [PLN]": ("srednia", "median"),
+       "odch. std. ceny – mediana [PLN]": ("odch", "median"), "odch. std. log(ceny) – mediana": ("odch_log", "median")})
+log_check["nachylenie log-log (wszystkie grupy)"] = slope
+print(log_check.round(3).to_string())
+log_check.round(3).rename_axis("grupy według średniej ceny").to_csv(RESULTS_DIR / "log_transform_check.csv", sep=";", decimal=",")
+
+# Cena a wiek auta: mediana i rozstęp międzykwartylowy
+by_age = train.groupby("age")["price"].quantile([0.25, 0.5, 0.75]).unstack() / 1000
+fig, ax = plt.subplots(figsize=(7, 3.8))
+ax.fill_between(by_age.index, by_age[0.25], by_age[0.75], color="#2a6fb0", alpha=0.25, label="kwartyl 1–3")
+ax.plot(by_age.index, by_age[0.5], color="#2a6fb0", marker="o", ms=3, label="mediana")
+ax.set(xlabel="Wiek auta [lata]", ylabel="Cena [tys. PLN]", title="Cena ofertowa a wiek auta", ylim=(0, None))
+ax.legend()
+fig.tight_layout()
+fig.savefig(RESULTS_DIR / "price_vs_age.png", dpi=150)
+
+# %% [markdown]
+# ## 5. Modele
+#
+# Każdy model to jeden obiekt `fit`/`predict`, który zawiera w sobie wszystkie przekształcenia danych.
+# Dzięki temu w walidacji krzyżowej parametry przekształceń (mediany, średnie i odchylenia standardowe,
+# listy kategorii, kolejność kategorii) wyznacza się osobno w każdym podziale, tylko na jego części uczącej.
 
 
 # %%
-def evaluate(name: str, y_true: np.ndarray, y_pred: np.ndarray, seconds: float) -> dict:
-    """Miary jakości liczone w złotówkach (po powrocie z log-skali); R² jako podstawowa miara regresji."""
+def evaluate(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    """Miary jakości liczone w złotówkach (po powrocie z log-skali)."""
+    y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
+    ape = np.abs((y_true - y_pred) / y_true) * 100
     return {
-        "model": name,
-        "R2": r2_score(y_true, y_pred),
         "RMSE [PLN]": np.sqrt(mean_squared_error(y_true, y_pred)),
+        "R2": r2_score(y_true, y_pred),
         "MAE [PLN]": mean_absolute_error(y_true, y_pred),
-        "MAPE [%]": np.mean(np.abs((y_true - y_pred) / y_true)) * 100,
-        "MdAPE [%]": np.median(np.abs((y_true - y_pred) / y_true)) * 100,
-        "czas uczenia [s]": seconds,
+        "MAPE [%]": ape.mean(),
+        "MdAPE [%]": np.median(ape),
     }
 
 
-results, predictions = [], {}
+class MeanOrderEncoder(TransformerMixin, BaseEstimator):
+    """Koduje kategorie liczbami w kolejności rosnącej średniej zmiennej objaśnianej.
 
-# 4.0 Model naiwny: mediana ceny dla pary marka + model (punkt odniesienia)
-t = time.time()
-train_df = X_train[["vehicle_brand", "vehicle_model"]].assign(logp=y_train_log.values)
-med_bm = train_df.groupby(["vehicle_brand", "vehicle_model"])["logp"].median()
-med_b = train_df.groupby("vehicle_brand")["logp"].median()
-key = pd.MultiIndex.from_frame(X_test[["vehicle_brand", "vehicle_model"]])
-pred = pd.Series(med_bm.reindex(key).values, index=X_test.index)
-pred = pred.fillna(X_test["vehicle_brand"].map(med_b)).fillna(y_train_log.median())
-predictions["Mediana (marka+model)"] = np.exp(pred.values)
-results.append(evaluate("Mediana (marka+model)", y_test, predictions["Mediana (marka+model)"], time.time() - t))
-
-# 4.1 Regresja grzbietowa (Ridge), zmienne kategoryczne -> one-hot, cechy liczbowe standaryzowane.
-# Parametr regularyzacji λ (w scikit-learn: alpha) dobieramy 5-krotną walidacją krzyżową na zbiorze
-# uczącym: wybieramy wartość o najmniejszym średnim błędzie średniokwadratowym log(ceny).
-# Przekształcenia (one-hot, mediany, standaryzacja) są częścią potoku, więc w każdym podziale
-# wyznacza się je tylko na części uczącej.
-RIDGE_ALPHAS = np.logspace(-2, 3, 11)  # 0,01 ... 1000
-linear = Pipeline([
-    ("prep", ColumnTransformer([
-        ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=5), CAT_COLS),
-        ("num", Pipeline([
-            ("impute", SimpleImputer(strategy="median")),
-            ("scale", StandardScaler()),
-        ]), NUM_COLS),
-        ("eq", "passthrough", EQ_COLS),
-    ])),
-    ("model", Ridge()),
-])
-ridge_search = GridSearchCV(
-    linear, {"model__alpha": RIDGE_ALPHAS}, scoring="neg_mean_squared_error",
-    cv=KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE), n_jobs=4,
-)
-ridge_search.fit(X_train, y_train_log)  # po wyborze λ model jest uczony ponownie na całym zbiorze uczącym
-ridge_cv = pd.DataFrame({
-    "lambda (alpha)": RIDGE_ALPHAS,
-    "MSE log(ceny) w CV – średnia": -ridge_search.cv_results_["mean_test_score"],
-    "MSE log(ceny) w CV – odch. std.": ridge_search.cv_results_["std_test_score"],
-})
-ridge_cv.to_csv(RESULTS_DIR / "ridge_alpha_cv.csv", index=False, sep=";", decimal=",", float_format="%.5f")
-ridge_alpha = ridge_search.best_params_["model__alpha"]
-print(ridge_cv.to_string(index=False))
-print(f"Ridge: wybrane λ = {ridge_alpha:g}")
-if ridge_alpha in (RIDGE_ALPHAS[0], RIDGE_ALPHAS[-1]):
-    print("Uwaga: wybrane λ leży na brzegu siatki – warto ją rozszerzyć.")
-linear = ridge_search.best_estimator_
-predictions["Regresja grzbietowa (Ridge)"] = np.exp(linear.predict(X_test))
-results.append(evaluate("Regresja grzbietowa (Ridge)", y_test, predictions["Regresja grzbietowa (Ridge)"],
-                        ridge_search.refit_time_))
-
-# 4.2 Las losowy (Breiman, 2001). Parametry zalecane dla regresji (Hastie i in., 2009, s. 592):
-# w każdym podziale losowana jest 1/3 cech, a liść musi zawierać co najmniej 5 obserwacji.
-# Cechy kategoryczne kodujemy liczbami w kolejności rosnącej średniej log(ceny) w zbiorze uczącym –
-# przy błędzie kwadratowym taki porządek pozwala drzewu znaleźć najlepszy podział cechy
-# kategorycznej (Hastie i in., 2009, s. 310). Kategorie nieznane w zbiorze uczącym -> brak danych
-# (las losowy w scikit-learn obsługuje braki danych).
-RF_PARAMS = dict(n_estimators=300, max_features=1 / 3, min_samples_leaf=5)
-X_train_rf, X_test_rf = X_train.copy(), X_test.copy()
-for c in CAT_COLS:
-    order = y_train_log.groupby(X_train[c]).mean().rank(method="first")
-    X_train_rf[c] = X_train[c].map(order).astype(float)
-    X_test_rf[c] = X_test[c].map(order).astype(float)
-rf = RandomForestRegressor(**RF_PARAMS, n_jobs=-1, random_state=RANDOM_STATE)
-t = time.time()
-rf.fit(X_train_rf, y_train_log)
-rf_seconds = time.time() - t
-predictions["Las losowy"] = np.exp(rf.predict(X_test_rf))
-results.append(evaluate("Las losowy", y_test, predictions["Las losowy"], rf_seconds))
-del rf  # las zajmuje dużo pamięci, a w dalszych krokach nie jest potrzebny
-
-# 4.3 HistGradientBoosting (scikit-learn), kategorie zakodowane porządkowo
-hgb = Pipeline([
-    ("prep", ColumnTransformer([
-        ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1,
-                               encoded_missing_value=-1), CAT_COLS),
-    ], remainder="passthrough")),
-    ("model", HistGradientBoostingRegressor(
-        max_iter=1000, learning_rate=0.1, max_leaf_nodes=63,
-        categorical_features=list(range(len(CAT_COLS))),
-        early_stopping=True, random_state=RANDOM_STATE,
-    )),
-])
-# HGB obsługuje maks. 255 kategorii na cechę – rzadkie modele/generacje łączymy w „inne”
-X_train_hgb, X_test_hgb = X_train.copy(), X_test.copy()
-for c in CAT_COLS:
-    top = X_train[c].value_counts().index[:250]
-    X_train_hgb[c] = X_train[c].where(X_train[c].isin(top), "inne")
-    X_test_hgb[c] = X_test[c].where(X_test[c].isin(top), "inne")
-t = time.time()
-hgb.fit(X_train_hgb, y_train_log)
-predictions["HistGradientBoosting"] = np.exp(hgb.predict(X_test_hgb))
-results.append(evaluate("HistGradientBoosting", y_test, predictions["HistGradientBoosting"], time.time() - t))
-
-# 4.4 LightGBM – gradient boosting z natywną obsługą wielu kategorii (np. 1 000+ modeli aut)
-X_train_lgb, X_test_lgb = X_train.copy(), X_test.copy()
-for c in CAT_COLS:
-    cats = pd.CategoricalDtype(sorted(X_train[c].unique()))
-    X_train_lgb[c] = X_train[c].astype(cats)
-    X_test_lgb[c] = X_test[c].where(X_test[c].isin(cats.categories)).astype(cats)  # nieznane w teście -> NaN
-
-# Parametry stałe oraz parametry wyjściowe (MVP sprzed strojenia – punkt odniesienia)
-LGBM_FIXED = dict(n_estimators=5000, subsample_freq=1, random_state=RANDOM_STATE, verbose=-1)
-LGBM_PARAMS_MVP = dict(
-    learning_rate=0.05, num_leaves=127, min_child_samples=20,
-    subsample=0.8, colsample_bytree=0.8, cat_smooth=10,
-)
-# Parametry wybrane w strojeniu: najniższy MAPE w 5-krotnej walidacji krzyżowej
-# (próba 27 w results/tuning_results.csv; model końcowy używa mniejszego kroku uczenia niż strojenie)
-LGBM_PARAMS = dict(
-    learning_rate=0.05, num_leaves=511, min_child_samples=5,
-    subsample=1.0, colsample_bytree=0.4, reg_lambda=20.0, max_bin=511,
-    cat_smooth=10, cat_l2=10.0, min_data_per_group=100,
-    objective="huber", alpha=0.3,  # funkcja Hubera: mniejsza wrażliwość na nietypowe ceny
-)
-
-
-def cv_lightgbm(params: dict, X_cv: pd.DataFrame, y_cv_log: pd.Series, n_splits: int = N_SPLITS) -> pd.DataFrame:
-    """Walidacja krzyżowa LightGBM na zbiorze uczącym (zbiór testowy nie bierze w niej udziału).
-
-    W każdym podziale model uczy się na k-1 częściach, a część odłożona służy do wczesnego
-    zatrzymania i do policzenia miar błędu w złotówkach.
+    Przy kwadratowej funkcji straty taki porządek pozwala drzewu znaleźć najlepszy podział cechy
+    kategorycznej (Hastie i in., 2009, s. 310). Kolejność wynika z cen, dlatego w każdym podziale
+    walidacji krzyżowej musi być wyznaczona na nowo. Kategorie nieznane -> brak danych.
     """
-    rows = []
-    folds = KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
-    for fold, (tr, va) in enumerate(folds.split(X_cv), start=1):
-        model = lgb.LGBMRegressor(**LGBM_FIXED, **params)
+
+    def __init__(self, columns):
+        self.columns = columns
+
+    def fit(self, X, y):
+        y = pd.Series(np.asarray(y), index=X.index)
+        self.orders_ = {c: y.groupby(X[c]).mean().rank(method="first") for c in self.columns}
+        return self
+
+    def transform(self, X):
+        X = X.copy()
+        for c in self.columns:
+            X[c] = X[c].map(self.orders_[c]).astype(float)
+        return X
+
+
+class LightGBMModel(RegressorMixin, BaseEstimator):
+    """LightGBM z kategoriami ustalanymi na danych uczących i wczesnym zatrzymaniem.
+
+    Gdy n_trees=None, liczbę drzew ustala wczesne zatrzymanie na 10% danych uczących wydzielonych
+    wewnątrz `fit`. Część podziału, na której liczony jest błąd walidacji, nie bierze w tym udziału.
+    """
+
+    def __init__(self, params=None, n_trees=None):
+        self.params = params
+        self.n_trees = n_trees
+
+    def _prepare(self, X):
+        X = X.copy()
+        for c, dtype in self.cat_dtypes_.items():
+            X[c] = X[c].where(X[c].isin(dtype.categories)).astype(dtype)  # nieznana kategoria -> brak
+        return X
+
+    def fit(self, X, y):
+        self.cat_dtypes_ = {c: pd.CategoricalDtype(sorted(X[c].unique())) for c in CAT_COLS}
+        fixed = dict(subsample_freq=1, random_state=RANDOM_STATE, verbose=-1, n_jobs=N_JOBS)
+        X = self._prepare(X)
+        if self.n_trees is None:
+            X_fit, X_stop, y_fit, y_stop = train_test_split(X, y, test_size=0.1, random_state=RANDOM_STATE)
+            self.model_ = lgb.LGBMRegressor(n_estimators=5000, **fixed, **(self.params or {}))
+            self.model_.fit(X_fit, y_fit, eval_set=[(X_stop, y_stop)],
+                            callbacks=[lgb.early_stopping(100, verbose=False)])
+            self.n_iter_ = self.model_.best_iteration_
+        else:
+            self.model_ = lgb.LGBMRegressor(n_estimators=self.n_trees, **fixed, **(self.params or {}))
+            self.model_.fit(X, y)
+            self.n_iter_ = self.n_trees
+        return self
+
+    def predict(self, X):
+        return self.model_.predict(self._prepare(X))
+
+
+def make_ridge(alpha):
+    """Regresja grzbietowa: zmienne 0/1 dla kategorii, mediany w miejsce braków, standaryzacja."""
+    return Pipeline([
+        ("prep", ColumnTransformer([
+            ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=5), CAT_COLS),
+            ("num", Pipeline([
+                ("impute", SimpleImputer(strategy="median")),
+                ("scale", StandardScaler()),
+            ]), NUM_COLS),
+            ("eq", "passthrough", EQ_COLS),
+        ])),
+        ("model", Ridge(alpha=alpha)),
+    ])
+
+
+def make_rf(n_estimators=300, **params):
+    """Las losowy (Breiman, 2001)."""
+    return Pipeline([
+        ("prep", MeanOrderEncoder(CAT_COLS)),
+        ("model", RandomForestRegressor(n_estimators=n_estimators, n_jobs=N_JOBS, random_state=RANDOM_STATE, **params)),
+    ])
+
+
+def make_hgb(max_iter=2000, early_stopping=True, **params):
+    """HistGradientBoosting; algorytm dopuszcza najwyżej 255 kategorii jednej cechy, dlatego najrzadsze łączymy.
+
+    Wczesne zatrzymanie korzysta z 10% danych uczących wydzielonych wewnątrz `fit`.
+    """
+    return Pipeline([
+        ("prep", ColumnTransformer([
+            ("cat", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1, max_categories=250), CAT_COLS),
+        ], remainder="passthrough")),
+        ("model", HistGradientBoostingRegressor(
+            max_iter=max_iter, early_stopping=early_stopping, validation_fraction=0.1,
+            n_iter_no_change=50, categorical_features=list(range(len(CAT_COLS))),
+            random_state=RANDOM_STATE, **params)),
+    ])
+
+
+def make_lgbm(n_trees=None, **params):
+    return LightGBMModel(params=params, n_trees=n_trees)
+
+
+FOLDS = list(KFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE).split(X_train))
+
+
+def cross_validate(model, log_target: bool = True) -> tuple[pd.DataFrame, pd.Series]:
+    """5-krotna walidacja krzyżowa na zbiorze uczącym; te same podziały dla wszystkich modeli.
+
+    Zwraca miary dla każdego podziału i prognozy dla części, na których model nie był uczony.
+    Model uczy się logarytmu ceny (log_target=True) albo ceny w złotych; błąd zawsze liczymy w złotych.
+    """
+    target = y_train_log if log_target else y_train
+    rows, oof = [], pd.Series(index=X_train.index, dtype=float)
+    for i, (tr, va) in enumerate(FOLDS, start=1):
+        m = clone(model)
         t0 = time.time()
-        model.fit(X_cv.iloc[tr], y_cv_log.iloc[tr],
-                  eval_set=[(X_cv.iloc[va], y_cv_log.iloc[va])],
-                  callbacks=[lgb.early_stopping(100, verbose=False)])
-        pred_va = np.exp(model.predict(X_cv.iloc[va]))
-        row = evaluate(f"{fold}", np.exp(y_cv_log.iloc[va].values), pred_va, time.time() - t0)
-        row["liczba drzew"] = model.best_iteration_
-        rows.append(row)
-    return pd.DataFrame(rows).rename(columns={"model": "podział"})
+        m.fit(X_train.iloc[tr], target.iloc[tr])
+        seconds = time.time() - t0
+        pred = m.predict(X_train.iloc[va])
+        pred = np.exp(pred) if log_target else pred
+        oof.iloc[va] = pred
+        last = m[-1] if isinstance(m, Pipeline) else m
+        rows.append({"podział": i, **evaluate(y_train.iloc[va], pred),
+                     "liczba drzew": getattr(last, "n_iter_", np.nan), "czas uczenia [s]": seconds})
+    table = pd.DataFrame(rows)
+    table["liczba drzew"] = pd.to_numeric(table["liczba drzew"], errors="coerce")
+    return table, oof
 
 
-# 4.4a Strojenie hiperparametrów: losowe przeszukiwanie, każda konfiguracja oceniana w 5-krotnej CV.
-# Dla szybkości przeszukiwanie używa learning_rate=0.1; model końcowy uczony jest z mniejszym krokiem.
-TUNING_SPACE = {
+# %% [markdown]
+# ### 5a. Dobór hiperparametrów w klasach modeli
+#
+# Regresja grzbietowa i las losowy: wszystkie kombinacje z siatki. HistGradientBoosting i LightGBM:
+# przeszukiwanie losowe, po N_TRIALS konfiguracji. W przeszukiwaniu współczynnik uczenia wynosi 0,1,
+# a las ma 100 drzew; w porównaniu modeli (5b) odpowiednio 0,05 i 300.
+
+# %%
+RIDGE_GRID = [{"alpha": float(a)} for a in np.logspace(-2, 3, 11)]  # 0,01 ... 1000
+RF_GRID = [{"max_features": mf, "min_samples_leaf": leaf}
+           for mf in (0.2, 1 / 3, 0.5, 0.7, 1.0) for leaf in (1, 2, 5, 10)]  # obejmuje wartości zalecane: 1/3 cech, 5 obserwacji
+HGB_SPACE = {
+    "max_leaf_nodes": [31, 63, 127, 255],
+    "min_samples_leaf": [5, 10, 20, 40],
+    "max_features": [0.3, 0.5, 0.8, 1.0],
+    "l2_regularization": [0.0, 1.0, 5.0, 20.0],
+}
+LGBM_SPACE = {
     "num_leaves": [63, 127, 255, 511],
     "min_child_samples": [5, 10, 20, 40],
     "colsample_bytree": [0.3, 0.4, 0.5, 0.65, 0.8],
@@ -440,68 +492,144 @@ TUNING_SPACE = {
     "min_data_per_group": [50, 100, 200],
     "objective": ["regression", "huber"],  # huber: mniejsza wrażliwość na nietypowe ceny
 }
-if RUN_TUNING:
+
+
+def random_configs(space: dict, n: int) -> list[dict]:
     rng = np.random.default_rng(RANDOM_STATE)
-    trials = [dict(LGBM_PARAMS_MVP)]  # próba 0 = parametry MVP
-    for _ in range(N_TUNING_TRIALS):
-        trials.append({k: v[int(rng.integers(len(v)))] for k, v in TUNING_SPACE.items()})
-    tuning_rows = []
-    for i, params in enumerate(trials):
-        params = {**params, "learning_rate": 0.1}
-        if params.get("objective") == "huber":
-            params["alpha"] = 0.3  # próg funkcji Hubera w skali log(ceny)
-        cv = cv_lightgbm(params, X_train_lgb, y_train_log)
-        row = {"próba": i, **{k: params.get(k) for k in TUNING_SPACE},
-               "R2": round(cv["R2"].mean(), 4),
-               **cv[["RMSE [PLN]", "MAE [PLN]", "MAPE [%]", "MdAPE [%]", "liczba drzew"]].mean().round(2).to_dict(),
-               "czas [s]": round(cv["czas uczenia [s]"].sum())}
-        tuning_rows.append(row)
-        print(f"strojenie {i:2d}/{N_TUNING_TRIALS}: MAPE {row['MAPE [%]']:.2f}%  MAE {row['MAE [PLN]']:.0f}  {row['czas [s]']} s", flush=True)
-        pd.DataFrame(tuning_rows).sort_values("MAPE [%]").to_csv(
-            RESULTS_DIR / "tuning_results.csv", index=False, sep=";", decimal=",")
-    print(pd.DataFrame(tuning_rows).sort_values("MAPE [%]").head(10).to_string(index=False))
-
-# 4.4b Walidacja krzyżowa i model końcowy
-cv_tables = {}
+    return [{k: v[int(rng.integers(len(v)))] for k, v in space.items()} for _ in range(n)]
 
 
-def cv_and_fit(name: str, params: dict, X_fit: pd.DataFrame, y_fit_log: pd.Series) -> lgb.LGBMRegressor:
-    """5-krotna CV, a potem model uczony na całym podanym zbiorze (liczba drzew = średnia z CV)."""
-    cv = cv_lightgbm(params, X_fit, y_fit_log)
-    summary = cv.drop(columns="podział").agg(["mean", "std"]).rename(index={"mean": "średnia", "std": "odch. std."})
-    table = pd.concat([cv.set_index("podział"), summary])
-    cv_tables[name] = table.round(2).assign(R2=table["R2"].round(4))
-    print(f"{name}, {N_SPLITS}-krotna walidacja krzyżowa ({len(X_fit):,} ofert):")
-    print(cv_tables[name].to_string())
-    n_trees = int(round(cv["liczba drzew"].mean()))
-    model = lgb.LGBMRegressor(**{**LGBM_FIXED, "n_estimators": n_trees}, **params)
-    t0 = time.time()
-    model.fit(X_fit, y_fit_log)
-    model.fit_seconds_ = time.time() - t0
-    return model
+def lgbm_params(p: dict) -> dict:
+    return {**p, "alpha": 0.3} if p.get("objective") == "huber" else p  # próg funkcji Hubera w skali log(ceny)
 
 
-# Model z parametrami wyjściowymi (przed strojeniem) i model po strojeniu
-lgbm_mvp = cv_and_fit("LightGBM (parametry wyjściowe)", LGBM_PARAMS_MVP, X_train_lgb, y_train_log)
-lgbm = cv_and_fit("LightGBM (po strojeniu)", LGBM_PARAMS, X_train_lgb, y_train_log)
-for name, model in [("LightGBM (parametry wyjściowe)", lgbm_mvp), ("LightGBM (po strojeniu)", lgbm)]:
-    predictions[name] = np.exp(model.predict(X_test_lgb))
-    results.append(evaluate(name, y_test, predictions[name], model.fit_seconds_))
+SEARCH = {
+    "ridge": (RIDGE_GRID, lambda p: make_ridge(**p)),
+    "rf": (RF_GRID, lambda p: make_rf(n_estimators=100, **p)),
+    "hgb": (random_configs(HGB_SPACE, N_TRIALS), lambda p: make_hgb(learning_rate=0.1, **p)),
+    "lgbm": (random_configs(LGBM_SPACE, N_TRIALS), lambda p: make_lgbm(learning_rate=0.1, **lgbm_params(p))),
+}
+
+for key in TUNE:
+    configs, build = SEARCH[key]
+    rows = []
+    for i, params in enumerate(configs, start=1):
+        cv, _ = cross_validate(build(params))
+        means = cv.drop(columns="podział").mean()
+        rows.append({"próba": i, **params, **means, "odch. std. RMSE [PLN]": cv[MAIN_METRIC].std()})
+        print(f"{key} {i:2d}/{len(configs)}: RMSE {means[MAIN_METRIC]:.0f}  R2 {means['R2']:.4f}  "
+              f"MAE {means['MAE [PLN]']:.0f}  MAPE {means['MAPE [%]']:.2f}%  "
+              f"{cv['czas uczenia [s]'].sum():.0f} s  {params}", flush=True)
+        table = pd.DataFrame(rows).sort_values(MAIN_METRIC)
+        table.round(4).to_csv(RESULTS_DIR / f"tuning_{key}.csv", index=False, sep=";", decimal=",")
+    best_i = int(table["próba"].iloc[0]) - 1
+    # zapis po każdej klasie modeli – klasy można stroić w osobnych uruchomieniach
+    (RESULTS_DIR / f"best_params_{key}.json").write_text(json.dumps(configs[best_i], indent=2), encoding="utf-8")
+    print(f"{key}: wybrano próbę {best_i + 1}: {configs[best_i]}", flush=True)
+
+# jeden plik z wybranymi hiperparametrami wszystkich klas
+best_params = json.loads(BEST_PARAMS_PATH.read_text(encoding="utf-8")) if BEST_PARAMS_PATH.exists() else {}
+for key in MODEL_KEYS:
+    part = RESULTS_DIR / f"best_params_{key}.json"
+    if part.exists() and not TUNE_ONLY:
+        best_params[key] = json.loads(part.read_text(encoding="utf-8"))
+        part.unlink()
+if TUNE_ONLY:
+    sys.exit(0)
+BEST_PARAMS_PATH.write_text(json.dumps(best_params, indent=2), encoding="utf-8")
+print("Wybrane hiperparametry:", json.dumps(best_params, indent=2))
 
 # %% [markdown]
-# ## 5. Wyniki na zbiorze testowym
+# ### 5b. Porównanie najlepszych modeli z poszczególnych klas i wybór modelu końcowego
 
 # %%
-res = pd.DataFrame(results).round(2)
-res["R2"] = pd.DataFrame(results)["R2"].round(4)
-print(res.to_string(index=False))
-res.to_csv(RESULTS_DIR / "metrics.csv", index=False, sep=";", decimal=",")
-pd.concat(cv_tables, names=["wariant", "podział"]).to_csv(RESULTS_DIR / "cv_lightgbm.csv", sep=";", decimal=",")
+MODEL_NAMES = {"ridge": "Regresja grzbietowa", "rf": "Las losowy", "hgb": "HistGradientBoosting", "lgbm": "LightGBM"}
+candidates = {
+    "ridge": make_ridge(**best_params["ridge"]),
+    "rf": make_rf(**best_params["rf"]),
+    "hgb": make_hgb(learning_rate=0.05, max_iter=5000, **best_params["hgb"]),
+    "lgbm": make_lgbm(learning_rate=0.05, **lgbm_params(best_params["lgbm"])),
+}
+cv_tables, oof_predictions = {}, {}
+for key, model in candidates.items():
+    cv_tables[key], oof_predictions[key] = cross_validate(model)
+    print(MODEL_NAMES[key], cv_tables[key].round(4).to_string(index=False), sep="\n", flush=True)
 
-# Błąd najlepszego modelu w grupach aut. Przedziały cenowe wyznaczamy według wyceny modelu,
+comparison = pd.DataFrame([
+    {"model": MODEL_NAMES[k],
+     **{f"{m} – średnia": t[m].mean() for m in ["RMSE [PLN]", "R2", "MAE [PLN]", "MAPE [%]"]},
+     **{f"{m} – odch. std.": t[m].std() for m in ["RMSE [PLN]", "R2", "MAE [PLN]", "MAPE [%]"]},
+     "liczba drzew – średnia": t["liczba drzew"].mean(), "czas uczenia [s] – średnia": t["czas uczenia [s]"].mean()}
+    for k, t in cv_tables.items()])
+comparison.round(4).to_csv(RESULTS_DIR / "cv_comparison.csv", index=False, sep=";", decimal=",")
+pd.concat({MODEL_NAMES[k]: t for k, t in cv_tables.items()}, names=["model", "i"]).droplevel("i").round(4).to_csv(
+    RESULTS_DIR / "cv_folds.csv", sep=";", decimal=",")
+print(comparison.round(4).to_string(index=False))
+best = min(cv_tables, key=lambda k: cv_tables[k][MAIN_METRIC].mean())
+best_name = MODEL_NAMES[best]
+print(f"Model końcowy (najmniejszy średni {MAIN_METRIC} w walidacji krzyżowej): {best_name}")
+
+# Porównanie modeli: RMSE w kolejnych podziałach walidacji krzyżowej i średnia
+fig, ax = plt.subplots(figsize=(7, 3.4))
+order = list(reversed(candidates))
+ax.barh([MODEL_NAMES[k] for k in order], [cv_tables[k][MAIN_METRIC].mean() / 1000 for k in order],
+        color="#2a6fb0", height=0.6, label="średnia")
+for pos, k in enumerate(order):
+    ax.scatter(cv_tables[k][MAIN_METRIC] / 1000, [pos] * N_SPLITS, s=14, color="#c0392b", zorder=3,
+               label="pojedyncze podziały" if pos == 0 else None)
+ax.set(xlabel="RMSE [tys. PLN] – im mniej, tym lepiej", title="Walidacja krzyżowa: porównanie modeli")
+ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, fontsize=9, frameon=False)
+fig.tight_layout()
+fig.savefig(RESULTS_DIR / "model_comparison_rmse.png", dpi=150)
+
+# %% [markdown]
+# ### 5c. Sprawdzenie: logarytm ceny czy cena w złotych jako zmienna objaśniana
+#
+# Regresja grzbietowa i LightGBM z wybranymi hiperparametrami, kwadratowa funkcja straty, te same podziały.
+
+# %%
+lgbm_l2 = {**best_params["lgbm"], "objective": "regression"}
+target_rows = []
+for name, model in [("Regresja grzbietowa", make_ridge(**best_params["ridge"])),
+                    ("LightGBM", make_lgbm(learning_rate=0.05, **lgbm_l2))]:
+    for label, log_target in [("logarytm ceny", True), ("cena", False)]:
+        cv, oof = cross_validate(model, log_target)
+        target_rows.append({"model": name, "zmienna objaśniana": label,
+                            **cv[["RMSE [PLN]", "R2", "MAE [PLN]", "MAPE [%]"]].mean(),
+                            "ujemne prognozy ceny": int((oof <= 0).sum())})
+target_check = pd.DataFrame(target_rows)
+print(target_check.round(4).to_string(index=False))
+target_check.round(4).to_csv(RESULTS_DIR / "target_check.csv", index=False, sep=";", decimal=",")
+
+# %% [markdown]
+# ### 5d. Uczenie modelu końcowego na całym zbiorze uczącym
+
+# %%
+# Liczba drzew = średnia z walidacji krzyżowej, dlatego wczesne zatrzymanie nie jest już potrzebne
+if best != "lgbm":
+    raise SystemExit("Interpretacja i analiza scenariuszowa poniżej zakładają, że model końcowy to LightGBM.")
+n_trees = int(round(cv_tables[best]["liczba drzew"].mean()))
+final_model = make_lgbm(n_trees=n_trees, learning_rate=0.05, **lgbm_params(best_params["lgbm"]))
+final_model.fit(X_train, y_train_log)
+lgbm = final_model.model_
+print(f"{best_name}: {n_trees} drzew, {len(X_train):,} ofert uczących")
+
+
+def predict_price(frame: pd.DataFrame) -> np.ndarray:
+    return np.exp(final_model.predict(frame))
+
+
+# %% [markdown]
+# ## 6. Ocena modelu końcowego na zbiorze testowym (jednokrotna)
+
+# %%
+pred_test = pd.Series(predict_price(X_test), index=X_test.index)
+metrics = pd.DataFrame([{"model": best_name, "liczba ofert": len(X_test), **evaluate(y_test, pred_test)}])
+print(metrics.round(4).to_string(index=False))
+metrics.round(4).to_csv(RESULTS_DIR / "metrics.csv", index=False, sep=";", decimal=",")
+
+# Błąd modelu końcowego w grupach aut. Przedziały cenowe wyznaczamy według wyceny modelu,
 # a nie ceny rzeczywistej: przy wycenie auta salon zna tylko wycenę.
-best = "LightGBM (po strojeniu)"
-pred_test = pd.Series(predictions[best], index=X_test.index)
 abs_err = (pred_test - y_test).abs()
 ape_test = abs_err / y_test * 100
 
@@ -509,7 +637,7 @@ ape_test = abs_err / y_test * 100
 def group_metrics(m: pd.Series) -> dict:
     return {
         "liczba ofert": int(m.sum()),
-        "R2": r2_score(y_test[m], pred_test[m]),
+        "RMSE [PLN]": np.sqrt(((pred_test[m] - y_test[m]) ** 2).mean()),
         "MAE [PLN]": abs_err[m].mean(),
         "MAPE [%]": ape_test[m].mean(),
         "MdAPE [%]": ape_test[m].median(),
@@ -545,27 +673,48 @@ group_defs += [("liczba ofert modelu auta w zbiorze uczącym", label, m) for lab
 MIN_GROUP = 50  # grup mniejszych nie raportujemy – miary byłyby niestabilne
 by_group = pd.DataFrame([{"kryterium": k, "grupa": g, **group_metrics(m)}
                          for k, g, m in group_defs if m.sum() >= MIN_GROUP])
-by_group = by_group.round(1).assign(R2=by_group["R2"].round(3))
+by_group = by_group.round(1)
 print(by_group.to_string(index=False))
 by_group.to_csv(RESULTS_DIR / "error_by_group.csv", index=False, sep=";", decimal=",")
 
+# Błąd wyceny a marża salonu. Gdyby salon odkupił auto za wycenę pomniejszoną o marżę, a potem sprzedał je
+# po cenie z ogłoszenia, straciłby na autach, których cena jest niższa od wyceny o więcej niż marża.
+MARGINS = [0.05, 0.10, 0.15, 0.20]
+margin_groups = [
+    ("wszystkie oferty", pd.Series(True, index=X_test.index)),
+    ("modele aut: ponad 500 ofert w zbiorze uczącym", n_model > 500),
+    ("modele aut: 50–500 ofert", n_model.between(50, 500)),
+    ("modele aut: poniżej 50 ofert", n_model < 50),
+    ("wycena powyżej 200 tys. zł", price_band == "powyżej 200 tys."),
+]
+margin_risk = pd.DataFrame([
+    {"grupa": g, "liczba ofert": int(m.sum()),
+     **{f"marża {k:.0%}": (y_test[m] < pred_test[m] * (1 - k)).mean() * 100 for k in MARGINS}}
+    for g, m in margin_groups]).round(1)
+print("Odsetek ofert, których cena była niższa od wyceny pomniejszonej o marżę:")
+print(margin_risk.to_string(index=False))
+margin_risk.to_csv(RESULTS_DIR / "margin_risk.csv", index=False, sep=";", decimal=",")
 
+
+# %% [markdown]
+# ## 7. Interpretacja modelu
+
+# %%
 # Porównania „co by było, gdyby”: o ile zmienia się wycena modelu po zmianie jednej cechy tego samego auta
 # (auta ze zbioru testowego). To własność modelu, a nie oszacowanie efektu przyczynowego.
 def what_if(name: str, change, rows: pd.Series) -> dict:
-    X_base = X_test_lgb[rows]
+    X_base = X_test[rows]
     X_mod = X_base.copy()
     change(X_mod)
     X_mod["mileage_per_year"] = X_mod["mileage_km"] / X_mod["age"].clip(lower=1)
-    rel = (np.exp(lgbm.predict(X_mod)) / np.exp(lgbm.predict(X_base)) - 1) * 100
+    rel = (predict_price(X_mod) / predict_price(X_base) - 1) * 100
     return {"zmiana": name, "liczba aut": len(rel), "mediana zmiany wyceny [%]": np.median(rel),
             "kwartyl 1 [%]": np.percentile(rel, 25), "kwartyl 3 [%]": np.percentile(rel, 75)}
 
 
 def set_value(col, value):
     def change(frame):
-        frame[col] = value if not isinstance(frame[col].dtype, pd.CategoricalDtype) else pd.Categorical(
-            [value] * len(frame), dtype=frame[col].dtype)
+        frame[col] = value
     return change
 
 
@@ -589,14 +738,10 @@ what_if_res = pd.DataFrame([
 print(what_if_res.to_string(index=False))
 what_if_res.to_csv(RESULTS_DIR / "what_if.csv", index=False, sep=";", decimal=",")
 
-# %% [markdown]
-# ## 6. Wykresy
-
-# %%
 # Cena rzeczywista vs przewidywana (skala logarytmiczna)
 fig, ax = plt.subplots(figsize=(6, 6))
-ax.scatter(y_test, predictions[best], s=2, alpha=0.2, color="#2a6fb0")
-lims = [min(y_test.min(), predictions[best].min()) * 0.8, 1_500_000]
+ax.scatter(y_test, pred_test, s=2, alpha=0.2, color="#2a6fb0")
+lims = [min(y_test.min(), pred_test.min()) * 0.8, 1_500_000]
 ax.plot(lims, lims, color="#c0392b", lw=1)
 ax.set(xscale="log", yscale="log", xlim=lims, ylim=lims,
        xlabel="Cena rzeczywista [PLN]", ylabel="Cena przewidywana [PLN]",
@@ -605,7 +750,7 @@ fig.tight_layout()
 fig.savefig(RESULTS_DIR / "actual_vs_predicted.png", dpi=150)
 
 # Ważność cech (liczba zysków informacyjnych, top 20)
-imp = pd.Series(lgbm.booster_.feature_importance("gain"), index=X_train_lgb.columns)
+imp = pd.Series(lgbm.booster_.feature_importance("gain"), index=X_train.columns)
 imp = (imp / imp.sum() * 100).sort_values(ascending=False).head(20)
 imp.round(2).rename("udział [%]").rename_axis("cecha").to_csv(RESULTS_DIR / "feature_importance_top20.csv", sep=";", decimal=",")
 FEATURE_LABELS = {
@@ -636,19 +781,12 @@ ax.set(xlabel="Udział w redukcji błędu [%]", title="LightGBM – 20 najważni
 fig.tight_layout()
 fig.savefig(RESULTS_DIR / "feature_importance.png", dpi=150)
 
-# Porównanie modeli (MAE)
-fig, ax = plt.subplots(figsize=(7, 3.5))
-ax.barh(res["model"][::-1], res["MAE [PLN]"][::-1], color="#2a6fb0")
-ax.set(xlabel="MAE [PLN] – im mniej, tym lepiej", title="Porównanie modeli na zbiorze testowym")
-fig.tight_layout()
-fig.savefig(RESULTS_DIR / "model_comparison_mae.png", dpi=150)
-
 # %% [markdown]
-# ## 7. Zapis modelu i analiza scenariuszowa
+# ## 8. Zapis modelu i analiza scenariuszowa
 
 # %%
-joblib.dump({"model": lgbm, "cat_dtypes": {c: X_train_lgb[c].dtype for c in CAT_COLS},
-             "columns": list(X_train_lgb.columns)}, RESULTS_DIR / "lightgbm_model.joblib", compress=3)
+joblib.dump({"model": lgbm, "cat_dtypes": final_model.cat_dtypes_,
+             "columns": list(X_train.columns)}, RESULTS_DIR / "lightgbm_model.joblib", compress=3)
 
 # Analiza scenariuszowa: wycena przykładowych konfiguracji aut, które klient może zostawić w rozliczeniu.
 # Podajemy kluczowe cechy auta; pozostałe (kolor, napęd, zużycie paliwa, typowe wyposażenie itd.) przyjmujemy
@@ -679,9 +817,14 @@ SCENARIOS = [
         transmission="Manual", body_type="Station wagon", engine_cm3=1598, power_km=110, age=7, mileage_km=180_000)),
 ]
 MARGIN, PREP_COST = 0.10, 2_000  # założenia ilustracyjne: marżę i koszty przygotowania auta ustala salon
-# Przedział wyceny: 80% ofert ze zbioru testowego miało cenę między wyceną·R_LO a wyceną·R_HI
-R_LO, R_HI = (y_test / pred_test).quantile([0.1, 0.9])
-print(f"Przedział 80%: od {R_LO:.3f} do {R_HI:.3f} wyceny")
+# Przedział wyceny: 80% ofert miało cenę między wyceną·R_LO a wyceną·R_HI. Granice wyznaczamy na prognozach
+# z walidacji krzyżowej (zbiór uczący), a zbiór testowy służy do sprawdzenia, ile ofert mieści się w przedziale.
+R_LO, R_HI = (y_train / oof_predictions[best]).quantile([0.1, 0.9])
+coverage = (y_test / pred_test).between(R_LO, R_HI).mean() * 100
+print(f"Przedział 80%: od {R_LO:.3f} do {R_HI:.3f} wyceny; na zbiorze testowym mieści się w nim {coverage:.1f}% ofert")
+pd.Series({"dolna granica": R_LO, "górna granica": R_HI, "udział ofert testowych w przedziale [%]": coverage},
+          name="wartość").round(3).rename_axis("przedział 80%").to_csv(
+    RESULTS_DIR / "interval.csv", sep=";", decimal=",")
 
 
 def scenario_frame(spec: dict) -> tuple[pd.DataFrame, int]:
@@ -695,21 +838,18 @@ def scenario_frame(spec: dict) -> tuple[pd.DataFrame, int]:
     row.update(spec)
     row["mileage_per_year"] = row["mileage_km"] / max(row["age"], 1)
     row["equipment_count"] = sum(row[c] for c in EQ_COLS)
-    frame = pd.DataFrame([row])[X_train.columns]
-    for c in CAT_COLS:  # te same typy kategorii co w zbiorze uczącym LightGBM
-        frame[c] = frame[c].where(frame[c].isin(X_train_lgb[c].cat.categories)).astype(X_train_lgb[c].dtype)
-    return frame, len(comp)
+    return pd.DataFrame([row])[X_train.columns], len(comp)
 
 
 def value(frame: pd.DataFrame) -> float:
-    return float(np.exp(lgbm.predict(frame))[0])
+    return float(predict_price(frame)[0])
 
 
 scen_rows = []
 for name, spec in SCENARIOS:
     frame, n_comp = scenario_frame(spec)
     v = value(frame)
-    v_private = value(frame.assign(seller_type=pd.Categorical(["Private person"], dtype=frame["seller_type"].dtype)))
+    v_private = value(frame.assign(seller_type="Private person"))
     scen_rows.append({
         "konfiguracja": name, "rok produkcji": REFERENCE_YEAR - spec["age"], "przebieg [km]": spec["mileage_km"],
         "podobne oferty w zbiorze uczącym": n_comp, "elementy wyposażenia": int(frame["equipment_count"].iat[0]),
@@ -733,4 +873,4 @@ grid = pd.DataFrame(
 )
 print(grid.to_string())
 grid.to_csv(RESULTS_DIR / "scenario_grid.csv", sep=";", decimal=",")
-print(f"Wyniki zapisano w: {RESULTS_DIR}")
+print(f"Wyniki zapisano w katalogu: {RESULTS_DIR.name}")

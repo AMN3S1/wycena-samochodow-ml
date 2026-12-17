@@ -1,48 +1,48 @@
-kryterium;grupa;liczba ofert;R2;MAE [PLN];MAPE [%];MdAPE [%];błąd do 10% [% ofert];błąd do 20% [% ofert]
-wszystkie oferty;wszystkie;19374;0,945;9178,1;8,2;5,9;72,3;93,5
-wiek;0–2 lata;2379;0,927;18222,4;7,9;5,2;75,0;94,1
-wiek;3–4 lata;3992;0,953;10307,0;7,8;5,4;75,5;95,2
-wiek;5–6 lat;5474;0,929;8717,1;7,8;5,9;72,9;94,2
-wiek;7–8 lat;3913;0,917;6745,0;8,6;6,2;71,0;93,1
-wiek;9–10 lat;3616;0,878;5312,0;9,2;6,6;67,6;90,7
-wycena modelu [PLN];do 30 tys.;731;0,503;2444,7;9,6;7,1;64,7;89,9
-wycena modelu [PLN];30–50 tys.;4054;0,635;3079,6;7,9;5,9;72,8;94,1
-wycena modelu [PLN];50–100 tys.;8036;0,534;5351,0;7,4;5,4;75,9;95,1
-wycena modelu [PLN];100–200 tys.;4714;0,713;11635,1;8,7;6,2;70,4;92,8
-wycena modelu [PLN];powyżej 200 tys.;1839;0,861;35723,6;10,7;7,2;63,5;88,8
-typ nadwozia;kompakt;2847;0,97;4777,3;7,1;5,2;76,9;95,4
-typ nadwozia;kombi;3845;0,892;6459,7;7,7;5,9;73,0;94,9
-typ nadwozia;sedan;2882;0,931;12700,5;9,0;6,6;67,6;92,0
-typ nadwozia;SUV;5969;0,937;10760,6;7,7;5,4;75,5;94,5
-typ nadwozia;minivan;1409;0,937;7966,9;9,6;7,2;65,6;90,1
-typ nadwozia;auto miejskie;1258;0,951;3874,9;7,8;5,7;74,6;93,7
-typ nadwozia;auto małe;424;0,961;3337,2;8,3;6,2;71,7;93,6
-typ nadwozia;coupe;618;0,938;28119,4;13,8;9,2;54,9;84,5
-typ nadwozia;kabriolet;122;0,956;29928,3;12,9;10,2;49,2;80,3
-rodzaj paliwa;benzyna;9347;0,94;10050,7;8,2;5,7;73,0;93,4
-rodzaj paliwa;olej napędowy;8469;0,953;7894,9;8,3;6,2;71,4;93,7
-rodzaj paliwa;hybryda;852;0,945;11227,0;7,2;4,9;77,3;94,4
-rodzaj paliwa;benzyna + LPG;441;0,908;5470,6;8,8;6,0;70,5;92,5
-rodzaj paliwa;elektryczny;258;0,941;19344,9;9,0;6,9;65,9;91,9
-typ sprzedawcy;osoba prywatna;9303;0,931;9585,3;9,0;6,7;67,8;91,9
-typ sprzedawcy;dealer;7042;0,938;8593,6;8,0;5,5;74,4;94,0
-typ sprzedawcy;autoryzowany dealer;3029;0,977;9286,0;6,1;4,7;81,6;97,5
-marka;BMW;1612;0,91;16108,2;10,1;6,8;66,9;91,9
-marka;Volkswagen;1557;0,945;7083,0;8,1;6,3;71,9;94,1
-marka;Ford;1539;0,93;6249,1;8,1;6,1;71,2;93,4
-marka;Audi;1527;0,956;13243,4;8,7;6,8;68,0;92,7
-marka;Skoda;1363;0,961;5021,8;7,1;5,6;74,4;96,8
-marka;Opel;1216;0,956;3732,3;7,1;5,5;76,9;95,6
-marka;Mercedes-Benz;1131;0,947;20318,1;9,5;6,9;65,3;89,1
-marka;Toyota;1114;0,908;5585,1;6,5;4,5;82,5;95,7
-marka;Renault;1004;0,961;4028,6;7,2;5,3;76,7;95,5
-marka;Peugeot;773;0,935;4950,0;7,8;5,5;73,0;93,7
-marka;Kia;726;0,966;4661,5;6,5;4,4;81,4;96,3
-marka;Volvo;701;0,953;8767,0;7,8;5,7;73,8;93,7
-marka;Hyundai;670;0,94;4270,0;6,4;5,0;82,1;96,6
-marka;Citroën;492;0,928;4387,8;8,1;6,3;71,3;94,7
-marka;Nissan;459;0,959;4724,7;6,5;5,0;83,0;96,7
-marka;pozostałe marki;3490;0,924;13125,2;9,7;6,4;67,4;90,8
-liczba ofert modelu auta w zbiorze uczącym;poniżej 50;1313;0,904;23928,7;13,7;8,9;55,1;82,9
-liczba ofert modelu auta w zbiorze uczącym;50–500;9447;0,954;10110,8;8,3;6,1;71,3;93,2
-liczba ofert modelu auta w zbiorze uczącym;ponad 500;8614;0,961;5906,7;7,3;5,4;76,1;95,5
+kryterium;grupa;liczba ofert;RMSE [PLN];MAE [PLN];MAPE [%];MdAPE [%];błąd do 10% [% ofert];błąd do 20% [% ofert]
+wszystkie oferty;wszystkie;19374;22378,3;9205,5;8,3;6,0;71,9;93,5
+wiek;0–2 lata;2379;40741,0;18197,8;8,1;5,5;74,4;93,8
+wiek;3–4 lata;3992;21065,7;10400,1;7,9;5,6;75,4;95,0
+wiek;5–6 lat;5474;21588,0;8815,2;8,0;6,0;72,0;94,2
+wiek;7–8 lat;3913;14918,7;6692,8;8,7;6,3;70,6;93,1
+wiek;9–10 lat;3616;12444,7;5280,8;9,2;6,7;67,3;91,0
+wycena modelu [PLN];do 30 tys.;734;3262,0;2457,1;9,7;7,2;62,5;90,2
+wycena modelu [PLN];30–50 tys.;4076;4399,7;3191,9;8,0;6,1;72,3;93,9
+wycena modelu [PLN];50–100 tys.;8014;13031,2;5435,3;7,5;5,5;75,4;95,3
+wycena modelu [PLN];100–200 tys.;4695;18103,2;11822,4;8,9;6,3;70,3;92,4
+wycena modelu [PLN];powyżej 200 tys.;1855;60170,6;34754,4;10,7;7,3;63,2;89,1
+typ nadwozia;kompakt;2847;8262,3;4799,8;7,3;5,5;76,0;95,5
+typ nadwozia;kombi;3845;18508,6;6557,0;7,9;6,1;72,2;95,0
+typ nadwozia;sedan;2882;27882,6;12838,8;9,2;6,8;66,9;91,6
+typ nadwozia;SUV;5969;24150,2;10818,1;7,9;5,5;75,3;94,5
+typ nadwozia;minivan;1409;15343,7;8108,5;9,8;7,3;64,3;88,7
+typ nadwozia;auto miejskie;1258;6879,3;3941,6;7,8;6,0;74,3;94,7
+typ nadwozia;auto małe;424;5138,2;3345,4;8,4;6,4;70,5;93,6
+typ nadwozia;coupe;618;55165,2;27795,1;13,7;8,3;57,1;85,4
+typ nadwozia;kabriolet;122;39013,9;23917,1;12,2;8,9;54,1;80,3
+rodzaj paliwa;benzyna;9347;26405,3;9889,8;8,3;5,8;73,1;93,6
+rodzaj paliwa;olej napędowy;8469;16694,5;8079,4;8,4;6,3;70,4;93,4
+rodzaj paliwa;hybryda;852;21404,1;11785,7;7,7;5,4;74,6;94,0
+rodzaj paliwa;benzyna + LPG;441;11444,6;5444,3;8,9;5,9;71,7;92,7
+rodzaj paliwa;elektryczny;258;38193,0;19402,2;9,2;7,7;67,4;91,5
+typ sprzedawcy;osoba prywatna;9303;22902,4;9571,8;9,1;6,8;67,5;91,7
+typ sprzedawcy;dealer;7042;23499,7;8646,8;8,2;5,7;73,5;94,2
+typ sprzedawcy;autoryzowany dealer;3029;17558,1;9379,6;6,2;4,9;81,3;97,4
+marka;BMW;1612;36659,3;16437,2;10,3;6,9;66,0;91,6
+marka;Volkswagen;1557;12148,4;7220,7;8,2;6,3;69,9;94,2
+marka;Ford;1539;12368,4;6389,7;8,2;6,3;70,5;93,4
+marka;Audi;1527;20923,6;13051,2;8,7;6,8;68,3;93,1
+marka;Skoda;1363;7414,7;5077,9;7,2;5,6;74,6;97,0
+marka;Opel;1216;5408,8;3927,9;7,4;5,8;74,6;95,9
+marka;Mercedes-Benz;1131;37531,2;20159,0;9,4;7,0;65,6;90,4
+marka;Toyota;1114;16188,7;5854,4;6,7;4,9;82,7;96,1
+marka;Renault;1004;5873,0;4020,6;7,2;5,2;76,9;95,9
+marka;Peugeot;773;9511,9;5027,7;7,9;5,6;74,3;93,8
+marka;Kia;726;7300,4;4690,7;6,4;4,7;81,1;96,8
+marka;Volvo;701;13765,5;9147,6;8,2;5,9;71,8;92,2
+marka;Hyundai;670;8449,4;4384,3;6,6;5,0;82,2;96,4
+marka;Citroën;492;8551,0;4371,8;8,3;6,3;72,0;92,9
+marka;Nissan;459;7920,0;4873,9;6,8;5,2;81,7;95,9
+marka;pozostałe marki;3490;33930,2;12825,3;9,8;6,5;66,9;90,3
+liczba ofert modelu auta w zbiorze uczącym;poniżej 50;1313;53726,1;22959,4;14,0;8,8;55,1;81,3
+liczba ofert modelu auta w zbiorze uczącym;50–500;9447;22871,8;10160,3;8,3;6,1;71,2;93,3
+liczba ofert modelu auta w zbiorze uczącym;ponad 500;8614;10613,8;6062,0;7,5;5,6;75,2;95,6

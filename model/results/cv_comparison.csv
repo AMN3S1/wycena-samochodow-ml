@@ -1,0 +1,5 @@
+model;RMSE [PLN] – średnia;R2 – średnia;MAE [PLN] – średnia;MAPE [%] – średnia;RMSE [PLN] – odch. std.;R2 – odch. std.;MAE [PLN] – odch. std.;MAPE [%] – odch. std.;liczba drzew – średnia;czas uczenia [s] – średnia
+Regresja grzbietowa;28644,4333;0,9226;11759,6899;10,4858;2254,1005;0,013;244,1955;0,1627;;5,6484
+Las losowy;27479,9334;0,9284;10849,2647;9,738;2888,301;0,0158;188,8488;0,1462;;73,1877
+HistGradientBoosting;26162,3807;0,9353;10099,3838;8,906;2021,413;0,0111;159,8509;0,161;730,0;81,8605
+LightGBM;24287,2424;0,9442;9599,5567;8,6804;1984,2538;0,01;169,1696;0,1569;776,6;9,1761

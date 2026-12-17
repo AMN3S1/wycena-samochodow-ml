@@ -1,0 +1,5 @@
+model;zmienna objaśniana;RMSE [PLN];R2;MAE [PLN];MAPE [%];ujemne prognozy ceny
+Regresja grzbietowa;logarytm ceny;28644,4333;0,9226;11759,6899;10,4858;0
+Regresja grzbietowa;cena;35708,7428;0,88;18494,5069;21,6951;598
+LightGBM;logarytm ceny;24575,5809;0,9429;9843,5431;8,8276;0
+LightGBM;cena;24357,6547;0,944;10037,9675;9,3591;0
